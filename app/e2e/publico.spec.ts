@@ -40,7 +40,7 @@ test("ingreso muestra un error comprensible y permite volver a intentar", async 
 
 test("registro inicial y protección de rutas privadas", async ({ page, request }, info) => {
   await page.goto("/registro");
-  await expect(page.getByLabel("Email", { exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Continuar con Google", exact: true })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
   await page.screenshot({ path: info.outputPath("registro.png"), fullPage: true });
   await page.goto("/panel");
