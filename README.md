@@ -251,7 +251,8 @@ remanente al garante y pausa global.
   `npm run indexar` o el botón "Sincronizar" del admin).
 - La **allowance** de la treasury al contrato vence (~170 días) y hay que
   renovarla (ver `docs/despliegue-testnet.md`).
-- Fase 2 pendiente: rendimiento de la garantía (Blend / DeFindex, 75/25).
+- Fase 2 pendiente: rendimiento de la garantía (Blend / DeFindex, 75/25); ver
+  [diseño y criterios de aceptación](docs/fase-2-rendimiento-garantia.md).
 
 ---
 
