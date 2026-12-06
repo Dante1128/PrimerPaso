@@ -268,6 +268,64 @@ function exigir(r: { error: { message: string } | null }, que: string) {
   if (r.error) throw new Error(`${que}: ${r.error.message}`);
 }
 
+async function buscarPrestamo(onchainLoanId: bigint) {
+  const { data, error } = await db().from("loans").select("id, depositor_address, onchain_position_id")
+    .eq("loan_contract_id", LOAN_ID).eq("onchain_loan_id", Number(onchainLoanId)).maybeSingle();
+  if (error) throw new Error(`loans: ${error.message}`);
+  return data;
+}
+
+/** Recalcula desde eventos únicos para que un reintento no reste dos veces. */
+async function registrarMovimientoReserva(
+  loanUuid: string | null,
+  type: "release" | "liquidation" | "return",
+  amount: unknown,
+  ev: Evento,
+) {
+  if (!loanUuid) return;
+  const { data: position, error } = await db().from("yield_positions")
+    .select("id, liquid_reserve_initial_usd")
+    .eq("loan_id", loanUuid).maybeSingle();
+  if (error) throw new Error(`yield_positions: ${error.message}`);
+  if (!position) return;
+
+  await insertarUnico("yield_reserve_movements", {
+    yield_position_id: position.id,
+    type,
+    amount_usd: usd(amount),
+    tx_hash: ev.txHash,
+    event_index: ev.indice,
+    created_at: ev.fecha,
+  }, "tx_hash,event_index");
+
+  const { data: movimientos, error: errorMovimientos } = await db().from("yield_reserve_movements")
+    .select("amount_usd").eq("yield_position_id", position.id);
+  if (errorMovimientos) throw new Error(`yield_reserve_movements: ${errorMovimientos.message}`);
+  const consumido = (movimientos ?? []).reduce((s, x) => s + Number(x.amount_usd), 0);
+  exigir(await db().from("yield_positions").update({
+    liquid_reserve_usd: Math.max(0, Number(position.liquid_reserve_initial_usd) - consumido),
+    updated_at: new Date().toISOString(),
+  }).eq("id", position.id), "yield_positions");
+}
+
+/** Suma los rescates liquidados; la proyección es repetible tras cualquier fallo parcial. */
+async function recalcularRendimiento(loanUuid: string, yieldPositionId: string) {
+  const { data: claims, error } = await db().from("yield_claims")
+    .select("realized_yield_usd, platform_share_usd").eq("loan_id", loanUuid).eq("status", "paid");
+  if (error) throw new Error(`yield_claims: ${error.message}`);
+  const yieldAccrued = (claims ?? []).reduce((s, c) => s + Number(c.realized_yield_usd ?? 0), 0);
+  const yieldToDepositor = (claims ?? []).reduce(
+    (s, c) => s + Math.max(0, Number(c.realized_yield_usd ?? 0) - Number(c.platform_share_usd ?? 0)),
+    0,
+  );
+  exigir(await db().from("loans").update({ yield_accrued: yieldAccrued, yield_to_depositor: yieldToDepositor }).eq("id", loanUuid), "loans");
+  exigir(await db().from("yield_positions").update({
+    yield_accrued_usd: yieldAccrued,
+    yield_to_depositor_usd: yieldToDepositor,
+    updated_at: new Date().toISOString(),
+  }).eq("id", yieldPositionId), "yield_positions");
+}
+
 // ---------------------------------------------------------------------------
 // Proyecciones
 // ---------------------------------------------------------------------------
@@ -331,6 +389,110 @@ async function proyectar(ev: Evento) {
       break;
     }
 
+    case "yield_position_funded": {
+      const onchainLoanId = BigInt(ev.topics[1] as bigint);
+      const loanUuid = await refrescarPrestamo(onchainLoanId, ev);
+      if (!loanUuid) break;
+      const loan = await buscarPrestamo(onchainLoanId);
+      if (!loan) throw new Error(`Préstamo #${onchainLoanId} no disponible para indexar rendimiento`);
+      await insertarUnico("yield_positions", {
+        loan_id: loanUuid,
+        loan_contract_id: ev.contrato,
+        position_onchain_id: Number(ev.topics[0]),
+        depositor_address: loan.depositor_address,
+        liquid_reserve_initial_usd: usd(d.liquid_reserve),
+        liquid_reserve_usd: usd(d.liquid_reserve),
+        invested_initial_usd: usd(d.invested_basis),
+        shares_initial: Number(BigInt(d.shares as bigint)),
+        created_at: ev.fecha,
+        updated_at: ev.fecha,
+      }, "loan_contract_id,position_onchain_id");
+      break;
+    }
+
+    case "yield_claim_pending": {
+      const onchainLoanId = BigInt(d.loan_id as bigint);
+      const loan = await buscarPrestamo(onchainLoanId);
+      if (!loan) throw new Error(`Préstamo #${onchainLoanId} no disponible para indexar reclamo`);
+      const { data: position, error } = await db().from("yield_positions").select("id")
+        .eq("loan_contract_id", ev.contrato).eq("position_onchain_id", Number(ev.topics[1])).maybeSingle();
+      if (error) throw new Error(`yield_positions: ${error.message}`);
+      if (!position) throw new Error(`Posición DeFindex #${ev.topics[1]} no indexada`);
+
+      await insertarUnico("yield_claims", {
+        loan_id: loan.id,
+        yield_position_id: position.id,
+        loan_contract_id: ev.contrato,
+        onchain_claim_id: Number(ev.topics[0]),
+        position_onchain_id: Number(ev.topics[1]),
+        depositor_address: String(d.depositor),
+        shares: Number(BigInt(d.shares as bigint)),
+        basis_usd: usd(d.basis),
+        platform_share_bps: Number(d.platform_share_bps),
+        status: "pending",
+        pending_tx_hash: ev.txHash,
+        created_at: ev.fecha,
+      }, "loan_contract_id,onchain_claim_id");
+      await insertarUnico("collateral_events", {
+        loan_id: loan.id,
+        position_onchain_id: Number(ev.topics[1]),
+        type: "claim_pending",
+        amount: usd(d.basis),
+        to_address: String(d.depositor),
+        tx_hash: ev.txHash,
+        ledger: ev.ledger,
+        created_at: ev.fecha,
+      }, "tx_hash,type");
+      break;
+    }
+
+    case "yield_claim_settled": {
+      const claimId = Number(ev.topics[0]);
+      const onchainLoanId = BigInt(d.loan_id as bigint);
+      const loan = await buscarPrestamo(onchainLoanId);
+      if (!loan) throw new Error(`Préstamo #${onchainLoanId} no disponible para liquidar reclamo`);
+      const claimValues = {
+        status: "paid" as const,
+        amount_out_usd: usd(d.amount_out),
+        realized_yield_usd: usd(d.realized_yield),
+        platform_share_usd: usd(d.platform_share),
+        depositor_share_usd: usd(d.depositor_share),
+        settled_tx_hash: ev.txHash,
+        settled_at: ev.fecha,
+      };
+      exigir(await db().from("yield_claims").update(claimValues)
+        .eq("loan_contract_id", ev.contrato).eq("onchain_claim_id", claimId).eq("status", "pending"), "yield_claims");
+      const { data: claim, error } = await db().from("yield_claims")
+        .select("id, loan_id, yield_position_id").eq("loan_contract_id", ev.contrato).eq("onchain_claim_id", claimId).maybeSingle();
+      if (error) throw new Error(`yield_claims: ${error.message}`);
+      if (!claim) throw new Error(`Reclamo DeFindex #${claimId} no indexado`);
+      if (claim.loan_id !== loan.id) throw new Error(`El reclamo #${claimId} pertenece a otro préstamo`);
+
+      await recalcularRendimiento(claim.loan_id, claim.yield_position_id);
+      if (BigInt(d.platform_share as bigint) > BigInt(0)) {
+        await insertarUnico("platform_revenue", {
+          type: "yield_share",
+          amount_usd: usd(d.platform_share),
+          loan_id: claim.loan_id,
+          tx_hash: ev.txHash,
+          created_at: ev.fecha,
+        }, "tx_hash,type");
+      }
+      await insertarUnico("collateral_events", {
+        loan_id: claim.loan_id,
+        position_onchain_id: Number(ev.topics[1]),
+        type: "claim_paid",
+        amount: usd(d.depositor_share),
+        to_address: String(d.depositor),
+        tx_hash: ev.txHash,
+        ledger: ev.ledger,
+        created_at: ev.fecha,
+      }, "tx_hash,type");
+      exigir(await db().from("prepared_transactions").update({ confirmed_at: ev.fecha, result: { claimId } })
+        .eq("tx_hash", ev.txHash).eq("method", "claim_collateral"), "prepared_transactions");
+      break;
+    }
+
     case "payment_recorded": {
       const loanUuid = await refrescarPrestamo(BigInt(ev.topics[0] as bigint), ev);
       if (!loanUuid) break;
@@ -376,6 +538,7 @@ async function proyectar(ev: Evento) {
 
     case "collateral_released": {
       const loanUuid = await refrescarPrestamo(BigInt(ev.topics[0] as bigint), ev);
+      await registrarMovimientoReserva(loanUuid, "release", d.amount, ev);
       await insertarUnico(
         "collateral_events",
         {
@@ -398,6 +561,7 @@ async function proyectar(ev: Evento) {
 
     case "loan_liquidated": {
       const loanUuid = await refrescarPrestamo(BigInt(ev.topics[0] as bigint), ev);
+      await registrarMovimientoReserva(loanUuid, "liquidation", d.taken, ev);
       // Reparto de lo tomado: capital, luego interés, luego recargo.
       let resto = BigInt(d.taken as bigint);
       const capital = minimo(resto, BigInt(d.principal_due as bigint));
@@ -469,6 +633,7 @@ async function proyectar(ev: Evento) {
         },
         "tx_hash,type",
       );
+      if (dep?.loan_id) await registrarMovimientoReserva(dep.loan_id, "return", d.amount, ev);
       break;
     }
 
