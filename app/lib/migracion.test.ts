@@ -8,6 +8,13 @@ beforeAll(async () => {
     create role anon; create role authenticated; create role service_role;
     create table profiles(id uuid primary key);
     create table indexer_state(contract_id text primary key);
+    create type collateral_event_type as enum ('deposit', 'release', 'liquidation', 'return', 'withdraw');
+    create type revenue_type as enum ('interest', 'origination', 'late_fee', 'yield_share');
+    create table loans(
+      id uuid primary key, onchain_loan_id bigint not null,
+      yield_accrued numeric not null default 0, yield_to_depositor numeric not null default 0
+    );
+    create table platform_revenue(amount_usd numeric not null, type revenue_type not null);
     create table loan_applications(
       id int primary key, student_id uuid not null references profiles(id), status text not null,
       installments int not null,
@@ -16,6 +23,7 @@ beforeAll(async () => {
     insert into profiles values ('00000000-0000-4000-8000-000000000001');
   `);
   await db.exec(readFileSync(new URL("../../supabase/migrations/0005_consistencia.sql", import.meta.url), "utf8"));
+  await db.exec(readFileSync(new URL("../../supabase/migrations/0006_rendimiento_defindex.sql", import.meta.url), "utf8"));
 }, 30_000);
 afterAll(async () => { await db.close(); });
 
@@ -37,4 +45,21 @@ it("los clientes autenticados no pueden escribir transacciones preparadas", asyn
   try {
     await expect(db.exec("insert into prepared_transactions(tx_hash,profile_id,entity_id,method,expires_at) values ('hash','00000000-0000-4000-8000-000000000001','solicitud','open_loan',now())")).rejects.toThrow("permission denied");
   } finally { await db.exec("reset role"); }
+});
+
+it("la migración habilita el método de rescate solo para el servidor", async () => {
+  await db.exec("insert into prepared_transactions(tx_hash,profile_id,entity_id,method,expires_at) values ('claim-hash','00000000-0000-4000-8000-000000000001','1','claim_collateral',now())");
+  await db.exec("set role authenticated");
+  try {
+    await expect(db.exec("select * from yield_claims")).rejects.toThrow("permission denied");
+  } finally {
+    await db.exec("reset role");
+  }
+  await db.exec("set role service_role");
+  try {
+    const summary = await db.query<{ result: { pendingCount: number } }>("select yield_admin_summary() as result");
+    expect(summary.rows[0].result.pendingCount).toBe(0);
+  } finally {
+    await db.exec("reset role");
+  }
 });
