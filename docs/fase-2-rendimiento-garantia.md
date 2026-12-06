@@ -89,15 +89,32 @@ si una devolución es inmediata o está pendiente.
 
 ## Bloqueos identificados
 
-- El préstamo actual usa el USDC de prueba de PrimerPaso
-  (`CAPMNK...` en `docs/despliegue-testnet.md`). La guía Sandbox de DeFindex
-  indica BlendUSDC para su flujo Testnet; no se debe asumir que ambos activos
-  son intercambiables ni que el pool acepta el token de PrimerPaso.
+- **Compatibilidad comprobada el 6 de diciembre de 2026:** el contrato actual
+  de préstamo usa el USDC de prueba de PrimerPaso
+  (`CAPMNKFCRHNSIVOSQU3M65NEOYTYWT5VZJXQT5YAG3LYKKKMMZGKDX7J`). Una llamada
+  simulada y de solo lectura a `get_assets()` de la [bóveda DeFindex USDC de
+  Testnet](https://stellar.expert/explorer/testnet/contract/CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN)
+  devolvió como activo `CAQCFVLOBK5GIULPNZRGATJJMIZL5BSP7X5YJVMGCPTUEPFM4AVSRCJU`
+  y como estrategia `CALLOM5I7XLQPPOPQMYAHUWW4N7O3JKT42KQ4ASEEVBXDJQNJOALFSUY`
+  (`USDC Blend Strategy`). Son dos contratos de activo diferentes; el préstamo
+  existente no puede usar esa bóveda con su configuración actual.
+- Una segunda simulación de solo lectura (`fetch_total_managed_funds`) informó
+  4.510,3129606 USDC en el saldo líquido de la bóveda y cero invertido en la
+  estrategia. Por eso este estado confirma el activo, pero todavía no demuestra
+  que una retirada desde Blend pueda completarse cuando los fondos estén
+  invertidos.
+- La siguiente prueba necesita un despliegue aislado de `loan` inicializado
+  con el activo de la bóveda, o una estrategia/pool compatible con el activo
+  actual. Se conserva el despliegue existente como referencia y no se cambia
+  su `NEXT_PUBLIC_USDC_CONTRACT_ID`.
+- El faucet actual de la app acuña el token propio de PrimerPaso mediante
+  `USDC_ISSUER_SECRET`; no puede financiar cuentas con el activo BlendUSDC.
+  La prueba aislada debe usar el faucet de Blend o una ruta de fondeo separada.
 - Antes de una prueba integrada hace falta verificar en cadena la bóveda,
   estrategia, activo, roles y capacidad de rescate del despliegue Testnet
-   vigente.
-- DeFindex anuncia reinicios periódicos de Testnet; direcciones y cuentas deben
-  validarse de nuevo antes de cada sesión de integración.
+  vigente. La guía de DeFindex anuncia el próximo reinicio de Testnet para el
+  16 de diciembre de 2026; las direcciones de arriba son temporales y se deben
+  verificar de nuevo después del reinicio.
 
 ## Referencias técnicas
 
