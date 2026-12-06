@@ -9,6 +9,176 @@ export type Database = {
         Update: { confirmed_at?: string | null; result?: Json | null };
         Relationships: [];
       };
+      yield_positions: {
+        Row: {
+          created_at: string;
+          depositor_address: string;
+          id: string;
+          invested_initial_usd: number;
+          loan_contract_id: string;
+          loan_id: string;
+          liquid_reserve_initial_usd: number;
+          liquid_reserve_usd: number;
+          position_onchain_id: number;
+          shares_initial: number;
+          updated_at: string;
+          yield_accrued_usd: number;
+          yield_to_depositor_usd: number;
+        };
+        Insert: {
+          created_at?: string;
+          depositor_address: string;
+          id?: string;
+          invested_initial_usd?: number;
+          loan_contract_id: string;
+          loan_id: string;
+          liquid_reserve_initial_usd?: number;
+          liquid_reserve_usd?: number;
+          position_onchain_id: number;
+          shares_initial?: number;
+          updated_at?: string;
+          yield_accrued_usd?: number;
+          yield_to_depositor_usd?: number;
+        };
+        Update: {
+          depositor_address?: string;
+          invested_initial_usd?: number;
+          loan_contract_id?: string;
+          loan_id?: string;
+          liquid_reserve_initial_usd?: number;
+          liquid_reserve_usd?: number;
+          position_onchain_id?: number;
+          shares_initial?: number;
+          updated_at?: string;
+          yield_accrued_usd?: number;
+          yield_to_depositor_usd?: number;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "yield_positions_loan_id_fkey";
+            columns: ["loan_id"];
+            isOneToOne: false;
+            referencedRelation: "loans";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      yield_claims: {
+        Row: {
+          amount_out_usd: number | null;
+          basis_usd: number;
+          created_at: string;
+          depositor_address: string;
+          depositor_share_usd: number | null;
+          id: string;
+          loan_contract_id: string;
+          loan_id: string;
+          onchain_claim_id: number;
+          pending_tx_hash: string | null;
+          platform_share_bps: number;
+          platform_share_usd: number | null;
+          position_onchain_id: number;
+          realized_yield_usd: number | null;
+          settled_at: string | null;
+          settled_tx_hash: string | null;
+          shares: number;
+          status: "pending" | "paid";
+          yield_position_id: string;
+        };
+        Insert: {
+          amount_out_usd?: number | null;
+          basis_usd: number;
+          created_at?: string;
+          depositor_address: string;
+          depositor_share_usd?: number | null;
+          id?: string;
+          loan_contract_id: string;
+          loan_id: string;
+          onchain_claim_id: number;
+          pending_tx_hash?: string | null;
+          platform_share_bps: number;
+          platform_share_usd?: number | null;
+          position_onchain_id: number;
+          realized_yield_usd?: number | null;
+          settled_at?: string | null;
+          settled_tx_hash?: string | null;
+          shares: number;
+          status?: "pending" | "paid";
+          yield_position_id: string;
+        };
+        Update: {
+          amount_out_usd?: number | null;
+          basis_usd?: number;
+          depositor_address?: string;
+          depositor_share_usd?: number | null;
+          loan_contract_id?: string;
+          loan_id?: string;
+          onchain_claim_id?: number;
+          pending_tx_hash?: string | null;
+          platform_share_bps?: number;
+          platform_share_usd?: number | null;
+          position_onchain_id?: number;
+          realized_yield_usd?: number | null;
+          settled_at?: string | null;
+          settled_tx_hash?: string | null;
+          shares?: number;
+          status?: "pending" | "paid";
+          yield_position_id?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "yield_claims_loan_id_fkey";
+            columns: ["loan_id"];
+            isOneToOne: false;
+            referencedRelation: "loans";
+            referencedColumns: ["id"];
+          },
+          {
+            foreignKeyName: "yield_claims_yield_position_id_fkey";
+            columns: ["yield_position_id"];
+            isOneToOne: false;
+            referencedRelation: "yield_positions";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
+      yield_reserve_movements: {
+        Row: {
+          amount_usd: number;
+          created_at: string;
+          event_index: number;
+          id: string;
+          tx_hash: string;
+          type: "release" | "liquidation" | "return";
+          yield_position_id: string;
+        };
+        Insert: {
+          amount_usd: number;
+          created_at?: string;
+          event_index: number;
+          id?: string;
+          tx_hash: string;
+          type: "release" | "liquidation" | "return";
+          yield_position_id: string;
+        };
+        Update: {
+          amount_usd?: number;
+          created_at?: string;
+          event_index?: number;
+          tx_hash?: string;
+          type?: "release" | "liquidation" | "return";
+          yield_position_id?: string;
+        };
+        Relationships: [
+          {
+            foreignKeyName: "yield_reserve_movements_yield_position_id_fkey";
+            columns: ["yield_position_id"];
+            isOneToOne: false;
+            referencedRelation: "yield_positions";
+            referencedColumns: ["id"];
+          },
+        ];
+      };
       audit_logs: {
         Row: {
           action: string;
@@ -921,6 +1091,7 @@ export type Database = {
       };
       indexer_acquire_lock: { Args: { p_holder: string; p_seconds?: number }; Returns: boolean };
       indexer_release_lock: { Args: { p_holder: string }; Returns: undefined };
+      yield_admin_summary: { Args: Record<PropertyKey, never>; Returns: Json };
       is_staff_platform: { Args: Record<PropertyKey, never>; Returns: boolean };
       my_role: {
         Args: Record<PropertyKey, never>;
@@ -929,7 +1100,7 @@ export type Database = {
     };
     Enums: {
       application_status: "draft" | "submitted" | "approved" | "rejected" | "cancelled" | "opened";
-      collateral_event_type: "deposit" | "release" | "liquidation" | "return" | "withdraw";
+      collateral_event_type: "deposit" | "release" | "liquidation" | "return" | "withdraw" | "claim_pending" | "claim_paid";
       installment_status: "pending" | "paid" | "late" | "waived";
       invitation_status: "pending" | "accepted" | "expired" | "revoked";
       kyc_status: "draft" | "pending" | "approved" | "rejected";
@@ -1054,7 +1225,7 @@ export const Constants = {
   public: {
     Enums: {
       application_status: ["draft", "submitted", "approved", "rejected", "cancelled", "opened"],
-      collateral_event_type: ["deposit", "release", "liquidation", "return", "withdraw"],
+      collateral_event_type: ["deposit", "release", "liquidation", "return", "withdraw", "claim_pending", "claim_paid"],
       installment_status: ["pending", "paid", "late", "waived"],
       invitation_status: ["pending", "accepted", "expired", "revoked"],
       kyc_status: ["draft", "pending", "approved", "rejected"],
