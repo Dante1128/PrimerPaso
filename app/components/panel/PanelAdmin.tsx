@@ -58,6 +58,8 @@ type EstadoDeFindex = {
   vaultId?: string;
   activoPrestamo?: string;
   compatibleConPrestamo?: boolean;
+  bovedaConfiguradaEnContrato?: string | null;
+  coincideBovedaContrato?: boolean;
   consultadoEn?: string;
   activos?: {
     activo: string;
@@ -67,6 +69,15 @@ type EstadoDeFindex = {
     invertidoUsdc: string;
     totalUsdc: string;
   }[];
+  resumen?: {
+    realizedUsdc: number;
+    depositorUsdc: number;
+    platformUsdc: number;
+    liquidReserveUsdc: number;
+    pendingCount: number;
+    pendingBasisUsdc: number;
+    pendingClaims: { claimId: number; loanId: number; basisUsd: number; depositorAddress: string; createdAt: string }[];
+  };
 };
 
 function Rendimiento() {
@@ -104,6 +115,15 @@ function Rendimiento() {
             ) : (
               <Alerta tipo="error">El activo de la bóveda no coincide con el USDC del préstamo. Esta bóveda no puede recibir las garantías actuales.</Alerta>
             )}
+            {estado.coincideBovedaContrato === true ? (
+              <Alerta tipo="success">La bóveda del monitor también coincide con la dirección fijada en el contrato de préstamos.</Alerta>
+            ) : estado.coincideBovedaContrato === false && estado.bovedaConfiguradaEnContrato === null ? (
+              <Alerta tipo="info">El contrato de préstamos aún no tiene una bóveda DeFindex configurada.</Alerta>
+            ) : estado.coincideBovedaContrato === false ? (
+              <Alerta tipo="error">La dirección del monitor no coincide con la bóveda inmutable configurada en el contrato.</Alerta>
+            ) : (
+              <Alerta tipo="info">No se pudo confirmar la dirección de bóveda configurada en el contrato.</Alerta>
+            )}
             <div className="grid gap-4 md:grid-cols-2">
               <Dato label="Red" valor={estado.red} />
               <Dato label="Contrato de la bóveda" valor={<span className="break-all font-mono text-sm">{estado.vaultId}</span>} />
@@ -113,6 +133,32 @@ function Rendimiento() {
           </div>
         )}
       </Tarjeta>
+
+      {estado?.resumen && (
+        <Tarjeta titulo="Rendimiento realizado y rescates pendientes">
+          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <Dato label="Reserva líquida registrada" valor={usdc(estado.resumen.liquidReserveUsdc)} destacado />
+            <Dato label="Rendimiento realizado" valor={usdc(estado.resumen.realizedUsdc)} />
+            <Dato label="Asignado a depositantes" valor={usdc(estado.resumen.depositorUsdc)} />
+            <Dato label="Ingreso de la plataforma" valor={usdc(estado.resumen.platformUsdc)} />
+            <Dato label="Reclamos pendientes" valor={estado.resumen.pendingCount} />
+            <Dato label="Base pendiente de rescate" valor={usdc(estado.resumen.pendingBasisUsdc)} />
+          </div>
+          {estado.resumen.pendingClaims.length > 0 && (
+            <ul className="mt-4 divide-y divide-ink/10">
+              {estado.resumen.pendingClaims.map((claim) => (
+                <li key={claim.claimId} className="flex flex-wrap items-center gap-3 py-2 text-sm">
+                  <span className="font-semibold">Reclamo #{claim.claimId} · préstamo #{claim.loanId}</span>
+                  <span className="text-ink/60">Base {usdc(claim.basisUsd)}</span>
+                  <span className="break-all font-mono text-xs text-ink/50">{claim.depositorAddress}</span>
+                  <span className="ml-auto text-xs text-ink/50">{fecha(claim.createdAt)}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+          <p className="mt-3 text-xs text-ink/50">El valor pendiente es la base nominal de las participaciones; el rescate puede devolver una cantidad distinta.</p>
+        </Tarjeta>
+      )}
 
       {estado?.configurado && (
         <>
