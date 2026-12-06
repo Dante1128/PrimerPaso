@@ -12,120 +12,103 @@ Esta fase no cambia la red Testnet a Mainnet ni mueve fondos reales.
 
 ## Estado actual del software
 
-- `deposit_collateral` guarda USDC dentro del contrato `loan`.
-- `repay` devuelve la garantía proporcional al capital pagado dentro de la
-  misma transacción. El pago final devuelve todo el saldo restante.
-- `liquidate` también necesita que el USDC de garantía esté disponible en el
-  contrato para cobrar la deuda y devolver el remanente.
-- El contrato ya incluye `yield_share_platform_bps`, pero todavía no invierte
-  activos ni contabiliza rendimientos.
-- PostgreSQL ya tiene `yield_accrued`, `yield_to_depositor` y el tipo de ingreso
-  `yield_share`; esos campos aún no representan un flujo de rendimiento real.
-- **Monitor administrativo de solo lectura implementado el 6 de diciembre de
-  2026:** la pestaña Rendimiento consulta `get_assets()` y
-  `fetch_total_managed_funds()` por simulación Soroban, y muestra activo,
-  estrategia, pausa, saldo líquido e invertido. El endpoint exige rol admin,
-  no almacena la respuesta en caché y se habilita en Testnet configurando
-  `DEFINDEX_VAULT_CONTRACT_ID`. Compara el activo de la bóveda con el USDC del
-  préstamo y advierte si no coinciden. No deposita fondos, no invierte
-  garantías y no estima APY.
+**Implementación local completada el 6 de diciembre de 2026; no desplegada ni aceptada en Testnet.**
 
-## Decisión de integración
+- El contrato puede habilitar una sola bóveda DeFindex inmutable. Al configurarla,
+  consulta get_assets() y acepta únicamente una bóveda de un activo cuyo contrato
+  coincida con el USDC del préstamo. Sin configuración, el préstamo conserva la
+  ruta existente y no intenta invertir garantías.
+- Al abrir un préstamo, calcula una reserva usando el principal pendiente, el
+  interés impago más el interés simple de los periodos contratados que quedan y un
+  recargo conservador. Solo deposita en la bóveda el excedente sobre esa reserva,
+  y únicamente si supera 1.000 stroops. El depósito usa invest = true; la bóveda
+  y sus estrategias se administran según su propia configuración.
+- Los pagos liberan primero efectivo que excede la nueva reserva necesaria. La
+  parte liberada que siga respaldada por participaciones se convierte en un
+  reclamo identificable del depositante. En una liquidación, la reserva cubre el
+  cobro; el efectivo sobrante se devuelve y las participaciones restantes quedan
+  como reclamo.
+- El depositante firma claim_collateral para rescatar su reclamo. Si la bóveda
+  está pausada o no puede entregar liquidez, la transacción revierte y el reclamo
+  sigue pendiente. La pausa de PrimerPaso no bloquea un rescate firmado por el
+  depositante. El rescate solo se completa al recibir un importe positivo en USDC. Si la bóveda no puede entregar una cantidad positiva, el reclamo permanece pendiente y puede quedar así indefinidamente tras una pérdida total; la plataforma no cobra rendimiento sobre pérdidas.
+- El contrato registra ganancia solo al recibir USDC. Del rendimiento positivo
+  realizado asigna 75% al depositante y 25% a la plataforma por defecto. Cada
+  reclamo conserva el porcentaje vigente al abrir el préstamo.
+- Para que la reserva tenga un límite, el interés simple deja de devengarse al
+  completarse los periodos contratados. El recargo de mora sigue su regla aparte.
+  Este cambio afecta la política de préstamos y debe quedar aprobado antes de
+  actualizar un despliegue existente.
+- La migración 0006_rendimiento_defindex.sql agrega posiciones, reclamos,
+  movimientos de reserva, permisos de servidor y un resumen administrativo. El
+  indexador registra los eventos con claves únicas; si reintenta una proyección,
+  recalcula reservas e ingresos desde filas idempotentes.
+- El detalle del préstamo muestra los reclamos al depositante y permite firmar
+  el rescate con su wallet. El panel admin reúne reserva líquida registrada,
+  rendimiento realizado, reparto, ingresos de plataforma y reclamos pendientes.
+  La lectura de DeFindex sigue siendo de solo lectura y no presenta APY.
 
-Usar DeFindex como bóveda de integración y seleccionar una estrategia Blend
-compatible con el activo del préstamo. La lista de estrategias de una bóveda
-queda definida al crearla; por eso el activo, la estrategia, las comisiones y
-las direcciones deben verificarse antes de configurar el contrato. Las
-direcciones de Testnet no se deben fijar como permanentes.
+## Modelo de liquidez implementado
 
-El objetivo 75/25 se aplicará al saldo que sea seguro invertir, no se tratará
-como una garantía de liquidez. El 25% líquido por sí solo no alcanza para
-asegurar una devolución inmediata: hoy el contrato permite que un préstamo se
-pague por completo en una sola operación y libere el 100% de la garantía.
-Además, la documentación de Blend condiciona los retiros a la liquidez
-disponible del pool. Por tanto, la integración no debe invertir garantía activa
-hasta que exista una política compatible con esa obligación.
+La reserva se calcula en stroops, con redondeo hacia abajo por periodo igual al
+cálculo de interés del contrato:
 
-La primera implementación debe elegir y hacer explícito uno de estos modelos:
+1. capital_pendiente = principal - principal_pagado.
+2. periodos_restantes = cuotas_contratadas - periodos_devengados.
+3. interes_maximo = interes_impago + interes_por_periodo(capital_pendiente) × periodos_restantes.
+4. deuda_maxima = capital_pendiente + interes_maximo + recargo_conservador(deuda).
+5. invertible = max(0, garantia_bloqueada - deuda_maxima).
 
-1. **Rescate síncrono:** cada pago y liquidación pueden recuperar en la misma
-   transacción el USDC necesario. La garantía solo se contabiliza por el valor
-   conservador que se pueda rescatar en ese momento.
-2. **Liberación pendiente:** el pago de la deuda se confirma aunque una parte
-   de la garantía no pueda rescatarse inmediatamente; esa parte queda como un
-   derecho pendiente identificable para el depositante y se completa cuando
-   la estrategia devuelve liquidez.
+Si el excedente invertible no supera 1.000 stroops, se mantiene toda la garantía
+en el contrato. La reserva cubre el máximo bajo los términos y límites guardados
+para ese préstamo; no evita pérdidas del activo invertido ni reemplaza la
+verificación de colateral suficiente.
 
-No se mezclan ambos modelos implícitamente. La interfaz debe mostrar claramente
-si una devolución es inmediata o está pendiente.
+En un pago, el efectivo se libera solo hasta reserva_actual - reserva_requerida.
+Si la garantía proporcional a devolver supera ese efectivo, el remanente se
+representa con participaciones y un reclamo separado. El monto pagado por ese
+reclamo puede ser menor o mayor que su base nominal y puede tardar si la bóveda o
+la estrategia no tiene liquidez.
 
-## Reglas contables
+## Compatibilidad y aceptación en Testnet
 
-- Solo se reparte rendimiento positivo neto que ya se haya realizado y
-  recibido en USDC.
-- El principal de la garantía no es ingreso y no genera comisión de la
-  plataforma.
-- Una pérdida reduce el valor de los activos atribuibles a la estrategia; no
-  genera un cargo de rendimiento para PrimerPaso.
-- El porcentaje de plataforma se fija para cada posición o préstamo al iniciar
-  la exposición. Cambiar la configuración global no modifica posiciones
-  existentes.
-- El indexador debe procesar depósitos, rescates y reparto de manera
-  idempotente, vinculados a su hash de transacción.
-- No se registra como rendimiento el APY estimado ni la apreciación no
-  rescatada de una posición.
+La implementación no elimina el bloqueo de activo descubierto en la inspección
+anterior. El préstamo actual usa el token USDC de prueba de PrimerPaso
+(CAPMNKFCRHNSIVOSQU3M65NEOYTYWT5VZJXQT5YAG3LYKKKMMZGKDX7J), mientras que la
+bóveda DeFindex USDC consultada en Testnet reportó BlendUSDC
+(CAQCFVLOBK5GIULPNZRGATJJMIZL5BSP7X5YJVMGCPTUEPFM4AVSRCJU). Son contratos
+distintos; el contrato rechazará esa bóveda si se intenta configurarla. Se
+conserva el NEXT_PUBLIC_USDC_CONTRACT_ID actual.
 
-## Entregables de software
+Por ese motivo, el cambio queda opcional y el contrato existente no debe recibir
+la dirección de esa bóveda. Para habilitar la integración se requiere primero
+crear o seleccionar una bóveda con el mismo activo que use el préstamo, comprobar
+su estrategia, roles, comisiones, liquidez de retiro y activo vigente, y desplegar
+una instancia aislada con ese USDC. Las direcciones de Testnet son temporales;
+la guía de DeFindex anuncia un reinicio de la red el 16 de diciembre de 2026, por
+lo que deben verificarse de nuevo después del reinicio.
 
-1. **Compatibilidad Testnet:** confirmar que el USDC usado por PrimerPaso es el
-   activo aceptado por la bóveda y la estrategia elegidas; verificar límites,
-   comisiones, configuración de roles y ruta de rescate.
-2. **Modelo de liquidez:** implementar y documentar el modelo síncrono o el de
-   liberación pendiente antes de invertir garantía activa.
-3. **Adaptador Soroban:** permitir únicamente la bóveda y estrategia
-   configuradas; registrar participaciones por posición, pausas, depósitos,
-   rescates, valor recuperable y errores de estrategia.
-4. **Contabilidad e indexación:** agregar una migración nueva para el estado
-   necesario; conservar el historial existente y hacer idempotente el registro
-   del rendimiento realizado y su reparto.
-5. **Operación y panel:** el monitor de solo lectura ya muestra activo,
-   estrategia, pausa, saldo líquido e invertido, y compatibilidad con el USDC
-   del préstamo. Aún faltan valor rescatable, rendimiento realizado, reparto
-   y estado de rescates pendientes. El APY se presentará como
-   histórico/variable, nunca como promesa.
-6. **Aceptación en Testnet:** probar depósito, apertura, pago parcial, pago
-   total, mora, liquidación, rescate pausado, falta de liquidez, pérdida y
-   recuperación. No desplegar en Mainnet sin revisión independiente.
+Las pruebas añadidas usan un contrato mock local de bóveda para verificar activo
+incompatible, depósito, pago parcial, rendimiento, pausa, pérdida, liquidación y
+reintento del indexador. No se enviaron operaciones a Testnet. Antes de aceptar
+esta fase en Testnet faltan pruebas integradas con una bóveda compatible para
+pago parcial y total, mora, liquidación, estrategia pausada, falta de liquidez,
+pérdida, recuperación y rescate posterior.
 
-## Bloqueos identificados
+## Límites y riesgos que siguen abiertos
 
-- **Compatibilidad comprobada el 6 de diciembre de 2026:** el contrato actual
-  de préstamo usa el USDC de prueba de PrimerPaso
-  (`CAPMNKFCRHNSIVOSQU3M65NEOYTYWT5VZJXQT5YAG3LYKKKMMZGKDX7J`). Una llamada
-  simulada y de solo lectura a `get_assets()` de la [bóveda DeFindex USDC de
-  Testnet](https://stellar.expert/explorer/testnet/contract/CBMVK2JK6NTOT2O4HNQAIQFJY232BHKGLIMXDVQVHIIZKDACXDFZDWHN)
-  devolvió como activo `CAQCFVLOBK5GIULPNZRGATJJMIZL5BSP7X5YJVMGCPTUEPFM4AVSRCJU`
-  y como estrategia `CALLOM5I7XLQPPOPQMYAHUWW4N7O3JKT42KQ4ASEEVBXDJQNJOALFSUY`
-  (`USDC Blend Strategy`). Son dos contratos de activo diferentes; el préstamo
-  existente no puede usar esa bóveda con su configuración actual.
-- Una segunda simulación de solo lectura (`fetch_total_managed_funds`) informó
-  4.510,3129606 USDC en el saldo líquido de la bóveda y cero invertido en la
-  estrategia. Por eso este estado confirma el activo, pero todavía no demuestra
-  que una retirada desde Blend pueda completarse cuando los fondos estén
-  invertidos.
-- La siguiente prueba necesita un despliegue aislado de `loan` inicializado
-  con el activo de la bóveda, o una estrategia/pool compatible con el activo
-  actual. Se conserva el despliegue existente como referencia y no se cambia
-  su `NEXT_PUBLIC_USDC_CONTRACT_ID`.
-- El faucet actual de la app acuña el token propio de PrimerPaso mediante
-  `USDC_ISSUER_SECRET`; no puede financiar cuentas con el activo BlendUSDC.
-  La prueba aislada debe usar el faucet de Blend o una ruta de fondeo separada.
-- Antes de una prueba integrada hace falta verificar en cadena la bóveda,
-  estrategia, activo, roles y capacidad de rescate del despliegue Testnet
-  vigente. La guía de DeFindex anuncia el próximo reinicio de Testnet para el
-  16 de diciembre de 2026; las direcciones de arriba son temporales y se deben
-  verificar de nuevo después del reinicio.
-
+- Las estrategias de Blend y la propia bóveda pueden sufrir pérdidas o quedarse
+  sin liquidez para retiros; el reclamo no equivale a efectivo disponible.
+- La comisión se calcula solo sobre la ganancia positiva que se realizó en USDC;
+  no se estima rendimiento futuro ni APY.
+- Un error del adaptador o un cambio en la interfaz de DeFindex puede revertir la
+  transacción que abre el préstamo. La bóveda queda fija para evitar que una
+  actualización de dirección deje participaciones aisladas.
+- El límite de interés al plazo contractual cambia el tratamiento de deuda
+  vencida. Revisar esa política, los límites de parámetros y el tratamiento
+  legal/contable antes de cualquier actualización de un contrato desplegado.
+- La instancia local no está auditada. No debe migrarse a Mainnet sin revisión
+  independiente del contrato, estrategia, economía, permisos y UI de rescates.
 ## Referencias técnicas
 
 - [Integración de Blend: selección de pool, datos y depósitos/retiros](https://docs.blend.capital/tech-docs/integrations/integrate-pool)
