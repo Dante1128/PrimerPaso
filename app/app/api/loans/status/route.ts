@@ -58,12 +58,14 @@ export const GET = manejar(async (req: Request) => {
   if (!loan) throw new ErrorApi("Préstamo no encontrado", 404);
   if (!(await puedeVerPrestamo(loan, user))) throw new ErrorApi("No tienes acceso a este préstamo", 403);
 
-  const [onchain, cot, cuotas, pagos, garantia] = await Promise.all([
+  const [onchain, cot, cuotas, pagos, garantia, reclamos] = await Promise.all([
     leerPrestamo(loan.onchain_loan_id),
     loan.status === "active" ? cotizacion(loan.onchain_loan_id) : null,
     db.from("installments").select("*").eq("loan_id", loan.id).order("number"),
     db.from("payments").select("*").eq("loan_id", loan.id).order("created_at"),
     db.from("collateral_events").select("*").eq("loan_id", loan.id).order("created_at"),
+    db.from("yield_claims").select("onchain_claim_id, basis_usd, status, depositor_address, created_at, settled_at, depositor_share_usd")
+      .eq("loan_id", loan.id).order("created_at", { ascending: false }),
   ]);
 
   return Response.json({
@@ -84,5 +86,6 @@ export const GET = manejar(async (req: Request) => {
     cuotas: cuotas.data ?? [],
     pagos: pagos.data ?? [],
     garantia: garantia.data ?? [],
+    reclamos: reclamos.data ?? [],
   });
 });

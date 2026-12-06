@@ -45,6 +45,15 @@ type Detalle = {
   cuotas: { id: string; number: number; due_at: string; principal_due: number; interest_due: number; status: string; paid_at: string | null }[];
   pagos: { id: string; principal: number; interest: number; on_time: boolean | null; tx_hash: string; created_at: string }[];
   garantia: { id: string; type: string; amount: number; tx_hash: string; created_at: string }[];
+  reclamos: {
+    onchain_claim_id: number;
+    basis_usd: number;
+    status: "pending" | "paid";
+    depositor_address: string;
+    created_at: string;
+    settled_at: string | null;
+    depositor_share_usd: number | null;
+  }[];
 };
 
 const ICONO_GARANTIA: Record<string, "entra" | "sale" | "alerta"> = {
@@ -53,6 +62,8 @@ const ICONO_GARANTIA: Record<string, "entra" | "sale" | "alerta"> = {
   liquidation: "alerta",
   return: "entra",
   withdraw: "sale",
+  claim_pending: "alerta",
+  claim_paid: "entra",
 };
 
 const TIPO_GARANTIA: Record<string, string> = {
@@ -61,14 +72,17 @@ const TIPO_GARANTIA: Record<string, string> = {
   liquidation: "Cobrada por falta de pago",
   return: "Remanente devuelto",
   withdraw: "Retirada",
+  claim_pending: "Rescate pendiente",
+  claim_paid: "Rescate completado",
 };
 
 export default function DetallePrestamo({ loanId, onCambio }: { loanId: number; onCambio?: () => void }) {
-  const { getClient } = usePollar();
+  const { getClient, wallet } = usePollar();
   const [d, setD] = useState<Detalle | null>(null);
   const [error, setError] = useState("");
   const [pagando, setPagando] = useState(false);
-  const [ok, setOk] = useState<{ link?: string } | null>(null);
+  const [rescatando, setRescatando] = useState<number | null>(null);
+  const [ok, setOk] = useState<{ link?: string; kind: "payment" | "claim" } | null>(null);
   const { actualizando, recargarTras } = useRecargarTrasIndexar();
 
   const cargar = useCallback(
@@ -86,7 +100,7 @@ export default function DetallePrestamo({ loanId, onCambio }: { loanId: number; 
     setPagando(true);
     try {
       const r = await firmarYEnviar(getClient(), "/api/payments/prepare", "/api/payments/submit", { loanId });
-      setOk({ link: r.link as string | undefined });
+      setOk({ link: r.link as string | undefined, kind: "payment" });
       void recargarTras(r.hash, async () => {
         await cargar();
         onCambio?.();
@@ -95,6 +109,29 @@ export default function DetallePrestamo({ loanId, onCambio }: { loanId: number; 
       setError((e as Error).message);
     } finally {
       setPagando(false);
+    }
+  }
+
+  async function rescatar(claimId: number) {
+    setError("");
+    setOk(null);
+    setRescatando(claimId);
+    try {
+      const r = await firmarYEnviar(
+        getClient(),
+        "/api/yield/claims/prepare",
+        "/api/yield/claims/submit",
+        { claimId: String(claimId) },
+      );
+      setOk({ link: r.link as string | undefined, kind: "claim" });
+      void recargarTras(r.hash, async () => {
+        await cargar();
+        onCambio?.();
+      });
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setRescatando(null);
     }
   }
 
@@ -135,7 +172,7 @@ export default function DetallePrestamo({ loanId, onCambio }: { loanId: number; 
           </div>
           <div>
             <div className="mb-1.5 flex justify-between text-xs text-ink/60">
-              <span>Garantía liberada · {usdc(garantiaLiberada)}</span>
+              <span>Garantía devuelta o pendiente · {usdc(garantiaLiberada)}</span>
               <span className="font-semibold text-brandink">{pctGarantia.toFixed(0)}%</span>
             </div>
             <Barra pct={pctGarantia} />
@@ -177,7 +214,7 @@ export default function DetallePrestamo({ loanId, onCambio }: { loanId: number; 
         {ok && (
           <div className="mt-4">
             <Alerta tipo="success">
-              Listo, tu pago quedó registrado.{actualizando && " Actualizando datos…"}{" "}
+              {ok.kind === "payment" ? "Listo, tu pago quedó registrado." : "Listo, tu rescate fue enviado."}{actualizando && " Actualizando datos…"}{" "}
               {ok.link && (
                 <a href={ok.link} target="_blank" rel="noreferrer" className="font-semibold underline">
                   Ver comprobante público
@@ -187,6 +224,43 @@ export default function DetallePrestamo({ loanId, onCambio }: { loanId: number; 
           </div>
         )}
       </Tarjeta>
+
+      {d.reclamos.length > 0 && (
+        <Tarjeta titulo="Rescates de garantía">
+          <p className="mb-3 text-sm text-ink/60">
+            El rescate puede tardar si la estrategia no tiene liquidez. El monto final puede variar con el valor de las participaciones.
+          </p>
+          <ul className="divide-y divide-ink/10">
+            {d.reclamos.map((claim) => {
+              const esDepositante = wallet?.address === claim.depositor_address;
+              return (
+                <li key={claim.onchain_claim_id} className="flex flex-wrap items-center gap-3 py-3">
+                  <IconoMovimiento tipo={claim.status === "pending" ? "alerta" : "entra"} />
+                  <div className="min-w-48 flex-1">
+                    <p className="font-medium text-ink">
+                      {claim.status === "pending" ? "Pendiente" : "Rescatado"} · base {usdc(claim.basis_usd)}
+                    </p>
+                    <p className="text-xs text-ink/60">
+                      {claim.status === "paid" && claim.depositor_share_usd !== null
+                        ? `Recibiste ${usdc(claim.depositor_share_usd)} · `
+                        : ""}
+                      {fecha(claim.settled_at ?? claim.created_at)}
+                    </p>
+                  </div>
+                  {claim.status === "pending" && esDepositante && (
+                    <Boton onClick={() => rescatar(claim.onchain_claim_id)} disabled={rescatando !== null || actualizando}>
+                      {rescatando === claim.onchain_claim_id && <Spinner />} Rescatar garantía
+                    </Boton>
+                  )}
+                  {claim.status === "pending" && !esDepositante && (
+                    <span className="text-xs text-ink/50">Solo puede rescatar quien depositó</span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </Tarjeta>
+      )}
 
       <Tarjeta titulo="Calendario de cuotas">
         <div className="overflow-x-auto">

@@ -92,6 +92,16 @@ export type PaymentQuote = {
   late_fee: bigint;
 };
 
+export type YieldClaimOnchain = {
+  id: bigint;
+  position_id: bigint;
+  loan_id: bigint;
+  depositor: string;
+  shares: bigint;
+  basis: bigint;
+  platform_share_bps: number;
+};
+
 /** Los enums de Soroban llegan como ["Active"]; los dejamos como "Active". */
 function normalizarEnum<T extends { status: unknown }>(v: T): T {
   const s = v.status;
@@ -120,6 +130,21 @@ export async function leerPosicion(positionId: bigint | number) {
     | { id: bigint; depositor: string; borrower: string; amount: bigint; locked: bigint; loan_id?: bigint; status: string | string[] }
     | undefined;
   return v ? normalizarEnum(v) : null;
+}
+
+export async function leerReclamoRendimiento(claimId: bigint | number): Promise<YieldClaimOnchain | null> {
+  const claim = await simularLectura(LOAN_ID, "get_yield_claim", [arg.u64(claimId)]) as YieldClaimOnchain | null | undefined;
+  return claim ?? null;
+}
+
+/** Dirección de bóveda fijada en el contrato, undefined si la versión no la expone. */
+export async function leerBovedaDeRendimiento(): Promise<string | null | undefined> {
+  try {
+    const vault = await simularLectura(LOAN_ID, "get_yield_vault") as string | null | undefined;
+    return vault ?? null;
+  } catch {
+    return undefined;
+  }
 }
 
 export const poolDisponible = async () => BigInt((await simularLectura(LOAN_ID, "pool_available")) as bigint);
@@ -176,6 +201,12 @@ export class ErrorContrato extends Error {
 }
 
 const ERRORES_LOAN: Record<number, string> = {
+  17: "La bóveda debe usar el mismo activo del préstamo.",
+  18: "La bóveda ya está configurada y no se puede sustituir.",
+  19: "El reclamo de garantía no existe o no te pertenece.",
+  20: "La bóveda aún no puede devolver USDC; el reclamo sigue pendiente.",
+  21: "La reserva líquida no cubre la deuda máxima prevista.",
+  22: "Las participaciones invertidas no cubren este reclamo.",
   3: "La plataforma está en pausa.",
   4: "No tienes permiso para esta operación.",
   5: "La posición de garantía no existe.",

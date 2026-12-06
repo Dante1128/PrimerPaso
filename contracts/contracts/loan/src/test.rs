@@ -4,12 +4,11 @@ extern crate std;
 
 use super::*;
 use soroban_sdk::{
+    contract, contractimpl, contracttype,
     testutils::{storage::Persistent as _, Address as _, Ledger as _},
     token::{StellarAssetClient, TokenClient},
-    Address, Env,
+    vec, Address, Env, IntoVal, Map, Symbol, Val, Vec,
 };
-use std::vec::Vec;
-
 const T0: u64 = 1_700_000_000;
 /// Periodo mensual (30 días).
 const MES: u64 = 2_592_000;
@@ -31,6 +30,143 @@ fn params() -> LoanParams {
         min_principal: usdc(100),
         max_principal: usdc(3_000),
         max_installments: 12,
+    }
+}
+
+#[contract]
+struct MockDefindex;
+
+#[contracttype]
+#[derive(Clone)]
+enum MockVaultKey {
+    Asset,
+    TotalAssets,
+    TotalShares,
+    Paused,
+}
+
+#[contractimpl]
+impl MockDefindex {
+    pub fn initialize(env: Env, asset: Address) {
+        env.storage().instance().set(&MockVaultKey::Asset, &asset);
+        env.storage()
+            .instance()
+            .set(&MockVaultKey::TotalAssets, &0_i128);
+        env.storage()
+            .instance()
+            .set(&MockVaultKey::TotalShares, &0_i128);
+        env.storage().instance().set(&MockVaultKey::Paused, &false);
+    }
+
+    pub fn get_assets(env: Env) -> Vec<Map<Symbol, Val>> {
+        let asset: Address = env.storage().instance().get(&MockVaultKey::Asset).unwrap();
+        let mut config = Map::new(&env);
+        config.set(Symbol::new(&env, "address"), asset.into_val(&env));
+        vec![&env, config]
+    }
+
+    pub fn deposit(
+        env: Env,
+        amounts_desired: Vec<i128>,
+        amounts_min: Vec<i128>,
+        from: Address,
+        _invest: bool,
+    ) -> (Vec<i128>, i128, Option<Vec<i128>>) {
+        from.require_auth();
+        let amount = amounts_desired.get(0).unwrap();
+        if amount < amounts_min.get(0).unwrap()
+            || env
+                .storage()
+                .instance()
+                .get(&MockVaultKey::Paused)
+                .unwrap_or(false)
+        {
+            panic!("deposit unavailable");
+        }
+        let current = env.current_contract_address();
+        let asset: Address = env.storage().instance().get(&MockVaultKey::Asset).unwrap();
+        TokenClient::new(&env, &asset).transfer(&from, &current, &amount);
+        let total_assets: i128 = env
+            .storage()
+            .instance()
+            .get(&MockVaultKey::TotalAssets)
+            .unwrap();
+        let total_shares: i128 = env
+            .storage()
+            .instance()
+            .get(&MockVaultKey::TotalShares)
+            .unwrap();
+        env.storage()
+            .instance()
+            .set(&MockVaultKey::TotalAssets, &(total_assets + amount));
+        env.storage()
+            .instance()
+            .set(&MockVaultKey::TotalShares, &(total_shares + amount));
+        (vec![&env, amount], amount, None)
+    }
+
+    pub fn withdraw(env: Env, shares: i128, amounts_min: Vec<i128>, from: Address) -> Vec<i128> {
+        from.require_auth();
+        if env
+            .storage()
+            .instance()
+            .get(&MockVaultKey::Paused)
+            .unwrap_or(false)
+        {
+            panic!("withdraw paused");
+        }
+        let total_assets: i128 = env
+            .storage()
+            .instance()
+            .get(&MockVaultKey::TotalAssets)
+            .unwrap();
+        let total_shares: i128 = env
+            .storage()
+            .instance()
+            .get(&MockVaultKey::TotalShares)
+            .unwrap();
+        if shares <= 0 || shares > total_shares {
+            panic!("invalid shares");
+        }
+        let amount = shares * total_assets / total_shares;
+        if amount < amounts_min.get(0).unwrap() {
+            panic!("insufficient withdrawal");
+        }
+        let asset: Address = env.storage().instance().get(&MockVaultKey::Asset).unwrap();
+        TokenClient::new(&env, &asset).transfer(&env.current_contract_address(), &from, &amount);
+        env.storage()
+            .instance()
+            .set(&MockVaultKey::TotalAssets, &(total_assets - amount));
+        env.storage()
+            .instance()
+            .set(&MockVaultKey::TotalShares, &(total_shares - shares));
+        vec![&env, amount]
+    }
+
+    pub fn add_yield(env: Env, amount: i128) {
+        let assets: i128 = env
+            .storage()
+            .instance()
+            .get(&MockVaultKey::TotalAssets)
+            .unwrap();
+        env.storage()
+            .instance()
+            .set(&MockVaultKey::TotalAssets, &(assets + amount));
+    }
+
+    pub fn apply_loss(env: Env, amount: i128) {
+        let assets: i128 = env
+            .storage()
+            .instance()
+            .get(&MockVaultKey::TotalAssets)
+            .unwrap();
+        env.storage()
+            .instance()
+            .set(&MockVaultKey::TotalAssets, &(assets - amount));
+    }
+
+    pub fn set_paused(env: Env, paused: bool) {
+        env.storage().instance().set(&MockVaultKey::Paused, &paused);
     }
 }
 
@@ -93,6 +229,13 @@ fn setup() -> Ctx<'static> {
 }
 
 impl Ctx<'_> {
+    fn configurar_boveda(&self, asset: &Address) -> Address {
+        let vault = self.env.register(MockDefindex, ());
+        MockDefindexClient::new(&self.env, &vault).initialize(asset);
+        self.loan.set_yield_vault(&vault);
+        vault
+    }
+
     /// Cuenta nueva con saldo de USDC.
     fn cuenta(&self, saldo: i128) -> Address {
         let a = Address::generate(&self.env);
@@ -439,7 +582,8 @@ fn abrir_exige_operator_y_firma_del_prestatario() {
     assert_eq!(res, Err(Ok(Error::NoAutorizado.into())));
 
     ctx.abrir(pos, usdc(500), 5);
-    let firmantes: Vec<Address> = ctx.env.auths().iter().map(|(a, _)| a.clone()).collect();
+    let firmantes: std::vec::Vec<Address> =
+        ctx.env.auths().iter().map(|(a, _)| a.clone()).collect();
     assert!(firmantes.contains(&ctx.operator));
     assert!(firmantes.contains(&estudiante));
 
@@ -666,4 +810,269 @@ fn bump_funciona_en_pausa() {
     let id = ctx.abrir(pos, usdc(1_000), 10);
     ctx.loan.pause();
     ctx.loan.bump(&id);
+}
+
+#[test]
+fn solo_configura_una_boveda_con_el_mismo_activo() {
+    let ctx = setup();
+    let otro = ctx
+        .env
+        .register_stellar_asset_contract_v2(ctx.admin.clone())
+        .address();
+    let vault = ctx.env.register(MockDefindex, ());
+    MockDefindexClient::new(&ctx.env, &vault).initialize(&otro);
+
+    assert_eq!(
+        ctx.loan.try_set_yield_vault(&vault),
+        Err(Ok(Error::BovedaIncompatible.into()))
+    );
+    assert_eq!(ctx.loan.get_yield_vault(), None);
+
+    let compatible = ctx.configurar_boveda(&ctx.token.address);
+    assert_eq!(ctx.loan.get_yield_vault(), Some(compatible.clone()));
+    assert_eq!(
+        ctx.loan.try_set_yield_vault(&compatible),
+        Err(Ok(Error::BovedaYaConfigurada.into()))
+    );
+}
+
+#[test]
+fn garantias_sin_participaciones_siguen_libres_para_pagos_proporcionales() {
+    let ctx = setup();
+    let mut extremos = params();
+    extremos.max_ltv_bps = 10_000;
+    extremos.rate_bps = 10_000;
+    extremos.late_fee_bps = 10_000;
+    ctx.loan.set_params(&extremos);
+    let depositante = ctx.cuenta(usdc(1_250));
+    let pos = ctx
+        .loan
+        .deposit_collateral(&depositante, &depositante, &usdc(1_250));
+    ctx.configurar_boveda(&ctx.token.address);
+    let id = ctx.abrir(pos, usdc(1_000), 12);
+    let estado = ctx.loan.get_yield_position(&pos).unwrap();
+    assert_eq!(estado.invested_basis, 0);
+    assert_eq!(estado.reserve, usdc(1_250));
+
+    ctx.ir_a(T0 + MES + 1);
+    let q = ctx.loan.quote_next_payment(&id);
+    assert!(q.interest_due > 0);
+    ctx.loan
+        .repay(&depositante, &id, &usdc(100), &q.interest_due);
+
+    let loan = ctx.loan.get_loan(&id).unwrap();
+    assert_eq!(loan.collateral_released, usdc(125));
+    assert_eq!(
+        ctx.token.balance(&depositante),
+        usdc(990) - usdc(100) - q.interest_due + usdc(125)
+    );
+    let estado_final = ctx.loan.get_yield_position(&pos).unwrap();
+    assert_eq!(estado_final.pending_basis, 0);
+    assert_eq!(estado_final.reserve, usdc(1_125));
+}
+
+#[test]
+fn invierte_solo_el_excedente_y_reparte_rendimiento_realizado() {
+    let ctx = setup();
+    let depositante = ctx.cuenta(usdc(1_250));
+    let pos = ctx
+        .loan
+        .deposit_collateral(&depositante, &depositante, &usdc(1_250));
+    let vault = ctx.configurar_boveda(&ctx.token.address);
+    let id = ctx.abrir(pos, usdc(1_000), 10);
+
+    let inicial = ctx.loan.get_yield_position(&pos).unwrap();
+    assert!(inicial.reserve > 0);
+    assert!(inicial.invested_basis > 0);
+    assert_eq!(inicial.reserve + inicial.invested_basis, usdc(1_250));
+    assert_eq!(ctx.token.balance(&ctx.loan_addr), inicial.reserve);
+    assert_eq!(ctx.token.balance(&vault), inicial.invested_basis);
+
+    ctx.ir_a(T0 + MES + 1);
+    let q = ctx.loan.quote_next_payment(&id);
+    ctx.loan
+        .repay(&depositante, &id, &usdc(100), &q.interest_due);
+
+    let pendiente = ctx.loan.get_yield_position(&pos).unwrap();
+    assert!(pendiente.pending_basis > 0);
+    let claim_id = pendiente.claim_ids.get(0).unwrap();
+    let claim = ctx.loan.get_yield_claim(&claim_id).unwrap();
+    assert_eq!(claim.depositor, depositante);
+
+    let aumento = usdc(40);
+    ctx.token_admin.mint(&vault, &aumento);
+    MockDefindexClient::new(&ctx.env, &vault).add_yield(&aumento);
+    let antes_depositante = ctx.token.balance(&depositante);
+    let antes_treasury = ctx.token.balance(&ctx.treasury);
+    let recibido = ctx.loan.claim_collateral(&depositante, &claim_id);
+    let estado_final = ctx.loan.get_yield_position(&pos).unwrap();
+    let ganancia_realizada = estado_final.yield_accrued;
+    let parte_plataforma = ganancia_realizada * 2_500 / 10_000;
+
+    assert!(ganancia_realizada > 0);
+    assert_eq!(
+        recibido,
+        claim.basis + ganancia_realizada - parte_plataforma
+    );
+    assert_eq!(
+        ctx.token.balance(&depositante),
+        antes_depositante + recibido
+    );
+    assert_eq!(
+        ctx.token.balance(&ctx.treasury),
+        antes_treasury + parte_plataforma
+    );
+    assert_eq!(estado_final.pending_basis, 0);
+    assert_eq!(estado_final.pending_shares, 0);
+    assert_eq!(ctx.loan.get_yield_claim(&claim_id), None);
+}
+
+#[test]
+fn rescate_pausado_conserva_el_reclamo_y_sigue_disponible_en_pausa_global() {
+    let ctx = setup();
+    let depositante = ctx.cuenta(usdc(1_250));
+    let pos = ctx
+        .loan
+        .deposit_collateral(&depositante, &depositante, &usdc(1_250));
+    let vault = ctx.configurar_boveda(&ctx.token.address);
+    let id = ctx.abrir(pos, usdc(1_000), 10);
+    ctx.ir_a(T0 + MES + 1);
+    let q = ctx.loan.quote_next_payment(&id);
+    ctx.loan
+        .repay(&depositante, &id, &usdc(100), &q.interest_due);
+    let claim_id = ctx
+        .loan
+        .get_yield_position(&pos)
+        .unwrap()
+        .claim_ids
+        .get(0)
+        .unwrap();
+    let vault_client = MockDefindexClient::new(&ctx.env, &vault);
+    vault_client.set_paused(&true);
+    assert!(ctx
+        .loan
+        .try_claim_collateral(&depositante, &claim_id)
+        .is_err());
+    assert!(ctx.loan.get_yield_claim(&claim_id).is_some());
+
+    // La pausa de emergencia de PrimerPaso no debe bloquear un rescate del depositante.
+    ctx.loan.pause();
+    vault_client.set_paused(&false);
+    assert!(ctx.loan.claim_collateral(&depositante, &claim_id) > 0);
+    assert_eq!(ctx.loan.get_yield_claim(&claim_id), None);
+}
+
+#[test]
+fn una_perdida_reduce_el_reembolso_y_no_cobra_rendimiento_a_la_plataforma() {
+    let ctx = setup();
+    let depositante = ctx.cuenta(usdc(1_250));
+    let pos = ctx
+        .loan
+        .deposit_collateral(&depositante, &depositante, &usdc(1_250));
+    let vault = ctx.configurar_boveda(&ctx.token.address);
+    let id = ctx.abrir(pos, usdc(1_000), 10);
+    ctx.ir_a(T0 + MES + 1);
+    let q = ctx.loan.quote_next_payment(&id);
+    ctx.loan
+        .repay(&depositante, &id, &usdc(100), &q.interest_due);
+    let claim_id = ctx
+        .loan
+        .get_yield_position(&pos)
+        .unwrap()
+        .claim_ids
+        .get(0)
+        .unwrap();
+    let claim = ctx.loan.get_yield_claim(&claim_id).unwrap();
+    let perdida = usdc(50);
+    MockDefindexClient::new(&ctx.env, &vault).apply_loss(&perdida);
+    let treasury_antes = ctx.token.balance(&ctx.treasury);
+    let recuperado = ctx.loan.claim_collateral(&depositante, &claim_id);
+    let estado = ctx.loan.get_yield_position(&pos).unwrap();
+
+    assert!(recuperado < claim.basis);
+    assert_eq!(ctx.token.balance(&ctx.treasury), treasury_antes);
+    assert_eq!(estado.yield_accrued, 0);
+    assert_eq!(estado.yield_to_depositor, 0);
+}
+
+#[test]
+fn una_perdida_total_conserva_el_reclamo_hasta_que_haya_un_rescate_positivo() {
+    let ctx = setup();
+    let depositante = ctx.cuenta(usdc(1_250));
+    let pos = ctx
+        .loan
+        .deposit_collateral(&depositante, &depositante, &usdc(1_250));
+    let vault = ctx.configurar_boveda(&ctx.token.address);
+    let id = ctx.abrir(pos, usdc(1_000), 10);
+    let invertido = ctx.loan.get_yield_position(&pos).unwrap().invested_basis;
+    ctx.ir_a(T0 + MES + 1);
+    let q = ctx.loan.quote_next_payment(&id);
+    ctx.loan
+        .repay(&depositante, &id, &usdc(100), &q.interest_due);
+    let claim_id = ctx
+        .loan
+        .get_yield_position(&pos)
+        .unwrap()
+        .claim_ids
+        .get(0)
+        .unwrap();
+    let claim = ctx.loan.get_yield_claim(&claim_id).unwrap();
+
+    MockDefindexClient::new(&ctx.env, &vault).apply_loss(&invertido);
+    assert!(ctx
+        .loan
+        .try_claim_collateral(&depositante, &claim_id)
+        .is_err());
+    assert_eq!(ctx.loan.get_yield_claim(&claim_id), Some(claim.clone()));
+    assert_eq!(
+        ctx.loan.get_yield_position(&pos).unwrap().pending_basis,
+        claim.basis
+    );
+
+    // Una recuperación parcial que vuelve a entregar USDC permite reintentar;
+    // la pérdida no genera comisión para la plataforma.
+    let recuperacion = usdc(80);
+    ctx.token_admin.mint(&vault, &recuperacion);
+    MockDefindexClient::new(&ctx.env, &vault).add_yield(&recuperacion);
+    let recuperado = ctx.loan.claim_collateral(&depositante, &claim_id);
+    assert!(recuperado > 0 && recuperado < claim.basis);
+    assert_eq!(ctx.loan.get_yield_claim(&claim_id), None);
+    let estado = ctx.loan.get_yield_position(&pos).unwrap();
+    assert_eq!(estado.pending_basis, 0);
+    assert_eq!(estado.yield_accrued, 0);
+    assert_eq!(
+        ctx.token.balance(&ctx.treasury),
+        usdc(100_000) - usdc(990) + usdc(100) + q.interest_due
+    );
+}
+
+#[test]
+fn liquidacion_cubre_la_deuda_con_reserva_y_deja_el_exceso_como_reclamo() {
+    let ctx = setup();
+    let depositante = ctx.cuenta(usdc(1_250));
+    let pos = ctx
+        .loan
+        .deposit_collateral(&depositante, &depositante, &usdc(1_250));
+    ctx.configurar_boveda(&ctx.token.address);
+    let id = ctx.abrir(pos, usdc(1_000), 10);
+    let reserva = ctx.loan.get_yield_position(&pos).unwrap().reserve;
+
+    ctx.ir_a(T0 + 2 * MES + 1);
+    let deuda = ctx.loan.quote_next_payment(&id);
+    let tesoreria_antes = ctx.token.balance(&ctx.treasury);
+    ctx.loan.liquidate(&ctx.operator, &id);
+
+    let tomado = ctx.token.balance(&ctx.treasury) - tesoreria_antes;
+    let state = ctx.loan.get_yield_position(&pos).unwrap();
+    assert_eq!(
+        tomado,
+        usdc(1_000) + ctx.loan.get_loan(&id).unwrap().interest_accrued + deuda.late_fee
+    );
+    assert!(tomado <= reserva);
+    assert_eq!(state.reserve, 0);
+    assert!(state.pending_basis > 0);
+    assert_eq!(
+        ctx.loan.get_position(&pos).unwrap().status,
+        PositionStatus::Closed
+    );
 }

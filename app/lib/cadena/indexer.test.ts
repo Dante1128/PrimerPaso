@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { nativeToScVal } from "@stellar/stellar-sdk";
+import { Keypair, nativeToScVal } from "@stellar/stellar-sdk";
 
 type Fila = Record<string, unknown>;
 const estado = vi.hoisted(() => ({
@@ -75,6 +75,21 @@ function evento(tipo = "loan_opened") {
     value: nativeToScVal({ position_id: 1n, disbursed: 990000000n, origination_fee: 10000000n }),
   };
 }
+
+function eventoConDatos(tipo: string, txHash: string, indice: number, topics: unknown[], datos: Fila) {
+  return {
+    id: `10-${indice}`,
+    contractId: { toString: () => "loan" },
+    type: "contract",
+    ledger: 10,
+    ledgerClosedAt: "2026-01-01T00:00:00Z",
+    transactionIndex: 1,
+    inSuccessfulContractCall: true,
+    txHash,
+    topic: [nativeToScVal(tipo, { type: "symbol" }), ...topics.map((v) => nativeToScVal(v as never))],
+    value: nativeToScVal(datos as never),
+  };
+}
 beforeEach(() => {
   estado.tablas = { wallets: [{ address: "wallet", profile_id: "student" }],
     loan_applications: [{ id: "application", status: "approved" }],
@@ -116,5 +131,42 @@ describe("indexador con RPC y base simulados", () => {
     await sincronizar();
     expect(estado.tablas.loans[0].application_id).toBeNull();
     expect(estado.tablas.loan_applications[0].status).toBe("approved");
+  });
+  it("indexa rescates, reparte rendimiento y reconstruye la reserva de forma idempotente", async () => {
+    const depositor = Keypair.random().publicKey();
+    const usdc = 10_000_000n;
+    estado.eventos = [
+      eventoConDatos("collateral_deposited", "tx-deposit", 0, [1n, depositor], { depositor, amount: 125n * usdc }),
+      evento(),
+      eventoConDatos("yield_position_funded", "tx-open", 1, [1n, 1n], {
+        liquid_reserve: 20n * usdc, invested_basis: 105n * usdc, shares: 105n * usdc,
+      }),
+      eventoConDatos("collateral_released", "tx-release", 0, [1n, depositor], { amount: 2n * usdc }),
+      eventoConDatos("yield_claim_pending", "tx-release", 1, [1n, 1n], {
+        loan_id: 1n, depositor, basis: 3n * usdc, shares: 3n * usdc, platform_share_bps: 2500,
+      }),
+      eventoConDatos("yield_claim_settled", "tx-claim", 0, [1n, 1n], {
+        loan_id: 1n, depositor, basis: 3n * usdc, amount_out: 6n * usdc,
+        realized_yield: 3n * usdc, platform_share: 7_500_000n, depositor_share: 52_500_000n,
+      }),
+      eventoConDatos("collateral_returned", "tx-liquidate", 0, [1n, depositor], { amount: 15n * usdc }),
+      eventoConDatos("loan_liquidated", "tx-liquidate", 1, [1n], {
+        taken: 3n * usdc, principal_due: 3n * usdc, interest_due: 0n, late_fee: 0n,
+      }),
+    ];
+
+    expect((await sincronizar()).pendientes).toBe(0);
+    expect(estado.tablas.yield_positions).toHaveLength(1);
+    expect(estado.tablas.yield_positions[0].liquid_reserve_usd).toBeCloseTo(0);
+    expect(estado.tablas.yield_reserve_movements).toHaveLength(3);
+    expect(estado.tablas.yield_claims).toHaveLength(1);
+    expect(estado.tablas.yield_claims[0]).toMatchObject({ status: "paid", amount_out_usd: 6, realized_yield_usd: 3 });
+    expect(estado.tablas.loans[0].yield_accrued).toBeCloseTo(3);
+    expect(estado.tablas.loans[0].yield_to_depositor).toBeCloseTo(2.25);
+    expect(estado.tablas.platform_revenue.filter((r) => r.type === "yield_share")).toHaveLength(1);
+
+    await sincronizar();
+    expect(estado.tablas.platform_revenue.filter((r) => r.type === "yield_share")).toHaveLength(1);
+    expect(estado.tablas.loans[0].yield_accrued).toBeCloseTo(3);
   });
 });

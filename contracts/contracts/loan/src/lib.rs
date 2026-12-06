@@ -27,9 +27,12 @@
 //! Sin datos personales en la cadena: solo direcciones y montos.
 
 use soroban_sdk::{
+    auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
     contract, contractclient, contracterror, contractevent, contractimpl, contracttype,
-    panic_with_error, token, Address, BytesN, ContractExecutable, Env,
+    panic_with_error, token, Address, BytesN, ContractExecutable, Env, Map, Symbol, TryFromVal,
+    Val, Vec,
 };
+use soroban_sdk::{vec, IntoVal};
 
 const BPS: i128 = 10_000;
 const MESES_POR_ANIO: i128 = 12;
@@ -93,6 +96,44 @@ pub struct Position {
     pub locked: i128,
     pub loan_id: Option<u64>,
     pub status: PositionStatus,
+}
+
+/// Estado de rendimiento de una posición, separado para no cambiar la
+/// codificación de las posiciones creadas por versiones anteriores.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldPositionState {
+    /// USDC líquido reservado para cubrir la deuda máxima de liquidación.
+    pub reserve: i128,
+    /// Participaciones de bóveda que siguen respaldando esta posición.
+    pub invested_shares: i128,
+    /// Base nominal en USDC de las participaciones todavía invertidas.
+    pub invested_basis: i128,
+    /// Participaciones separadas en reclamos pendientes del depositante.
+    pub pending_shares: i128,
+    /// Base nominal agregada de los reclamos pendientes.
+    pub pending_basis: i128,
+    /// Identificadores de reclamos que deben conservar su TTL.
+    pub claim_ids: Vec<u64>,
+    /// Rendimiento positivo ya rescatado, antes de repartirlo.
+    pub yield_accrued: i128,
+    /// Parte del rendimiento realizado asignada al depositante.
+    pub yield_to_depositor: i128,
+    /// Porcentaje de plataforma fijado al abrir el préstamo.
+    pub platform_share_bps: u32,
+}
+
+/// Reclamo de participaciones DeFindex pendiente de rescate por el depositante.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldClaim {
+    pub id: u64,
+    pub position_id: u64,
+    pub loan_id: u64,
+    pub depositor: Address,
+    pub shares: i128,
+    pub basis: i128,
+    pub platform_share_bps: u32,
 }
 
 #[contracttype]
@@ -179,6 +220,10 @@ pub enum DataKey {
     Operator(Address),
     Position(u64),
     Loan(u64),
+    YieldVault,
+    YieldPosition(u64),
+    NextYieldClaimId,
+    YieldClaim(u64),
 }
 
 #[contracterror]
@@ -209,6 +254,18 @@ pub enum Error {
     /// La treasury no tiene saldo o allowance suficiente.
     PoolInsuficiente = 15,
     InvarianteViolado = 16,
+    /// La bóveda debe aceptar exactamente un activo igual al USDC del préstamo.
+    BovedaIncompatible = 17,
+    /// La configuración de bóveda es inmutable una vez asignada.
+    BovedaYaConfigurada = 18,
+    /// El retiro pendiente no existe o no pertenece al depositante.
+    ReclamoNoExiste = 19,
+    /// El rescate no devolvió un saldo positivo en el activo configurado.
+    RescateNoDisponible = 20,
+    /// La reserva líquida no alcanza la deuda máxima conservadora.
+    ReservaInsuficiente = 21,
+    /// Las participaciones invertidas no cubren el monto a separar.
+    ParticipacionInsuficiente = 22,
 }
 
 // --- Eventos ---
@@ -301,6 +358,56 @@ pub struct CollateralReturned {
 
 #[contractevent]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldVaultConfigured {
+    #[topic]
+    pub vault: Address,
+    pub asset: Address,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldPositionFunded {
+    #[topic]
+    pub position_id: u64,
+    #[topic]
+    pub loan_id: u64,
+    pub liquid_reserve: i128,
+    pub invested_basis: i128,
+    pub shares: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldClaimPending {
+    #[topic]
+    pub claim_id: u64,
+    #[topic]
+    pub position_id: u64,
+    pub loan_id: u64,
+    pub depositor: Address,
+    pub basis: i128,
+    pub shares: i128,
+    pub platform_share_bps: u32,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct YieldClaimSettled {
+    #[topic]
+    pub claim_id: u64,
+    #[topic]
+    pub position_id: u64,
+    pub loan_id: u64,
+    pub depositor: Address,
+    pub basis: i128,
+    pub amount_out: i128,
+    pub realized_yield: i128,
+    pub platform_share: i128,
+    pub depositor_share: i128,
+}
+
+#[contractevent]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ParamsUpdated {
     pub params: LoanParams,
 }
@@ -357,6 +464,127 @@ impl LoanContract {
         Self::validar_params(&env, &params);
         env.storage().instance().set(&DataKey::Params, &params);
         ParamsUpdated { params }.publish(&env);
+    }
+
+    /// Configura una sola bóveda DeFindex cuyo único activo sea el USDC del
+    /// contrato. La dirección queda fija para no dejar participaciones varadas.
+    pub fn set_yield_vault(env: Env, vault: Address) {
+        Self::require_admin(&env);
+        let storage = env.storage().instance();
+        if storage.has(&DataKey::YieldVault) {
+            panic_with_error!(&env, Error::BovedaYaConfigurada);
+        }
+        let assets: Vec<Map<Symbol, Val>> = env.invoke_contract(
+            &vault,
+            &Symbol::new(&env, "get_assets"),
+            Vec::<Val>::new(&env),
+        );
+        if assets.len() != 1 {
+            panic_with_error!(&env, Error::BovedaIncompatible);
+        }
+        let asset = Self::asset_address_from_map(&env, &assets.get(0).unwrap());
+        if asset != Self::usdc_address(&env) {
+            panic_with_error!(&env, Error::BovedaIncompatible);
+        }
+        storage.set(&DataKey::YieldVault, &vault);
+        YieldVaultConfigured { vault, asset }.publish(&env);
+    }
+
+    /// Devuelve la bóveda DeFindex configurada, si la integración está habilitada.
+    pub fn get_yield_vault(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::YieldVault)
+    }
+
+    /// Devuelve las reservas, participaciones y rescates pendientes de una posición.
+    pub fn get_yield_position(env: Env, position_id: u64) -> Option<YieldPositionState> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::YieldPosition(position_id))
+    }
+
+    /// Devuelve un reclamo de rendimiento aún no rescatado.
+    pub fn get_yield_claim(env: Env, claim_id: u64) -> Option<YieldClaim> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::YieldClaim(claim_id))
+    }
+
+    /// Rescata las participaciones de un reclamo y reparte solo la ganancia
+    /// positiva realizada. Una pérdida queda a cargo del depositante.
+    pub fn claim_collateral(env: Env, depositor: Address, claim_id: u64) -> i128 {
+        depositor.require_auth();
+        Self::extender_instancia(&env);
+        let claim: YieldClaim = env
+            .storage()
+            .persistent()
+            .get(&DataKey::YieldClaim(claim_id))
+            .unwrap_or_else(|| panic_with_error!(&env, Error::ReclamoNoExiste));
+        if claim.depositor != depositor {
+            panic_with_error!(&env, Error::NoAutorizado);
+        }
+
+        let vault = Self::yield_vault(&env);
+        let amounts_min = vec![&env, 1_i128];
+        let loan = env.current_contract_address();
+        let args: Vec<Val> = (claim.shares, amounts_min, loan.clone()).into_val(&env);
+        let amounts: Vec<i128> = env.invoke_contract(&vault, &Symbol::new(&env, "withdraw"), args);
+        if amounts.len() != 1 {
+            panic_with_error!(&env, Error::RescateNoDisponible);
+        }
+        let amount_out = amounts.get(0).unwrap();
+        if amount_out <= 0 {
+            panic_with_error!(&env, Error::RescateNoDisponible);
+        }
+
+        let realized_yield = (amount_out - claim.basis).max(0);
+        let platform_share = realized_yield * claim.platform_share_bps as i128 / BPS;
+        let depositor_share = amount_out - platform_share;
+        let usdc = Self::usdc(&env);
+        if platform_share > 0 {
+            usdc.transfer(
+                &env.current_contract_address(),
+                &Self::read_treasury(&env),
+                &platform_share,
+            );
+        }
+        usdc.transfer(
+            &env.current_contract_address(),
+            &depositor,
+            &depositor_share,
+        );
+
+        let mut state = Self::cargar_estado_rendimiento(&env, claim.position_id);
+        state.pending_shares -= claim.shares;
+        state.pending_basis -= claim.basis;
+        let mut claim_ids = Vec::new(&env);
+        for id in state.claim_ids.iter() {
+            if id != claim_id {
+                claim_ids.push_back(id);
+            }
+        }
+        state.claim_ids = claim_ids;
+        state.yield_accrued += realized_yield;
+        state.yield_to_depositor += realized_yield - platform_share;
+        env.storage()
+            .persistent()
+            .set(&DataKey::YieldPosition(claim.position_id), &state);
+        Self::extender(&env, &DataKey::YieldPosition(claim.position_id));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::YieldClaim(claim_id));
+        YieldClaimSettled {
+            claim_id,
+            position_id: claim.position_id,
+            loan_id: claim.loan_id,
+            depositor: depositor.clone(),
+            basis: claim.basis,
+            amount_out,
+            realized_yield,
+            platform_share,
+            depositor_share,
+        }
+        .publish(&env);
+        depositor_share
     }
 
     pub fn set_operator(env: Env, operator: Address, enabled: bool) {
@@ -562,6 +790,7 @@ impl LoanContract {
             rate_bps: p.rate_bps,
         }
         .publish(&env);
+        Self::iniciar_rendimiento(&env, &loan, &position, p.yield_share_platform_bps);
         id
     }
 
@@ -629,15 +858,69 @@ impl LoanContract {
         let liberar =
             Self::garantia_objetivo(&loan, loan.principal_paid) - loan.collateral_released;
         if liberar > 0 {
-            Self::usdc(&env).transfer(&env.current_contract_address(), &loan.depositor, &liberar);
             loan.collateral_released += liberar;
             position.locked -= liberar;
-            CollateralReleased {
-                loan_id,
-                depositor: loan.depositor.clone(),
-                amount: liberar,
+            if let Some(mut estado) = env
+                .storage()
+                .persistent()
+                .get::<_, YieldPositionState>(&DataKey::YieldPosition(position.id))
+            {
+                let reserva_requerida = if saldado {
+                    0
+                } else {
+                    Self::reserva_liquidacion_maxima(&loan)
+                };
+                let tiene_participaciones = estado.invested_basis > 0;
+                if tiene_participaciones && estado.reserve < reserva_requerida {
+                    panic_with_error!(&env, Error::ReservaInsuficiente);
+                }
+                let disponible = if tiene_participaciones {
+                    estado.reserve - reserva_requerida
+                } else {
+                    estado.reserve
+                };
+                let liberar_liquido = liberar.min(disponible);
+                if liberar_liquido > 0 {
+                    Self::usdc(&env).transfer(
+                        &env.current_contract_address(),
+                        &loan.depositor,
+                        &liberar_liquido,
+                    );
+                    estado.reserve -= liberar_liquido;
+                    CollateralReleased {
+                        loan_id,
+                        depositor: loan.depositor.clone(),
+                        amount: liberar_liquido,
+                    }
+                    .publish(&env);
+                }
+                let base_pendiente = liberar - liberar_liquido;
+                if base_pendiente > 0 {
+                    Self::crear_reclamo_rendimiento(
+                        &env,
+                        &mut estado,
+                        &position,
+                        loan_id,
+                        base_pendiente,
+                    );
+                }
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::YieldPosition(position.id), &estado);
+                Self::extender(&env, &DataKey::YieldPosition(position.id));
+            } else {
+                Self::usdc(&env).transfer(
+                    &env.current_contract_address(),
+                    &loan.depositor,
+                    &liberar,
+                );
+                CollateralReleased {
+                    loan_id,
+                    depositor: loan.depositor.clone(),
+                    amount: liberar,
+                }
+                .publish(&env);
             }
-            .publish(&env);
         }
 
         // Invariante: bloqueado * LTV >= deuda * 10000.
@@ -681,8 +964,18 @@ impl LoanContract {
 
         let mut position = Self::cargar_posicion(&env, loan.position_id);
         let bloqueado = position.locked;
-        let tomar = adeudado.min(bloqueado);
-        let devolver = bloqueado - tomar;
+        let mut estado_rendimiento = env
+            .storage()
+            .persistent()
+            .get::<_, YieldPositionState>(&DataKey::YieldPosition(position.id));
+        let tomar = if let Some(estado) = &estado_rendimiento {
+            if estado.invested_basis > 0 && adeudado > estado.reserve {
+                panic_with_error!(&env, Error::ReservaInsuficiente);
+            }
+            adeudado.min(estado.reserve).min(bloqueado)
+        } else {
+            adeudado.min(bloqueado)
+        };
 
         let usdc = Self::usdc(&env);
         if tomar > 0 {
@@ -692,12 +985,51 @@ impl LoanContract {
                 &tomar,
             );
         }
-        if devolver > 0 {
-            usdc.transfer(
-                &env.current_contract_address(),
-                &position.depositor,
-                &devolver,
-            );
+        if let Some(mut estado) = estado_rendimiento.take() {
+            let devolver_liquido = estado.reserve - tomar;
+            if devolver_liquido > 0 {
+                usdc.transfer(
+                    &env.current_contract_address(),
+                    &position.depositor,
+                    &devolver_liquido,
+                );
+                CollateralReturned {
+                    position_id: position.id,
+                    depositor: position.depositor.clone(),
+                    amount: devolver_liquido,
+                }
+                .publish(&env);
+            }
+            estado.reserve = 0;
+            if estado.invested_basis > 0 {
+                let base_pendiente = estado.invested_basis;
+                Self::crear_reclamo_rendimiento(
+                    &env,
+                    &mut estado,
+                    &position,
+                    loan_id,
+                    base_pendiente,
+                );
+            }
+            env.storage()
+                .persistent()
+                .set(&DataKey::YieldPosition(position.id), &estado);
+            Self::extender(&env, &DataKey::YieldPosition(position.id));
+        } else {
+            let devolver = bloqueado - tomar;
+            if devolver > 0 {
+                usdc.transfer(
+                    &env.current_contract_address(),
+                    &position.depositor,
+                    &devolver,
+                );
+                CollateralReturned {
+                    position_id: position.id,
+                    depositor: position.depositor.clone(),
+                    amount: devolver,
+                }
+                .publish(&env);
+            }
         }
 
         position.locked = 0;
@@ -719,14 +1051,6 @@ impl LoanContract {
             taken: tomar,
         }
         .publish(&env);
-        if devolver > 0 {
-            CollateralReturned {
-                position_id: position.id,
-                depositor: position.depositor,
-                amount: devolver,
-            }
-            .publish(&env);
-        }
     }
 
     /// Renueva la vida (TTL) de un préstamo y su garantía para que no se
@@ -836,6 +1160,173 @@ impl LoanContract {
 
     // --- Lógica interna ---
 
+    fn iniciar_rendimiento(env: &Env, loan: &Loan, position: &Position, platform_share_bps: u32) {
+        let vault = match Self::get_yield_vault(env.clone()) {
+            Some(vault) => vault,
+            None => return,
+        };
+        let reserva_calculada = Self::reserva_liquidacion_maxima(loan);
+        let monto_invertible = (position.locked - reserva_calculada).max(0);
+        let puede_invertir = monto_invertible >= 1_001;
+        let mut estado = YieldPositionState {
+            reserve: if puede_invertir {
+                reserva_calculada
+            } else {
+                position.locked
+            },
+            invested_shares: 0,
+            invested_basis: 0,
+            pending_shares: 0,
+            pending_basis: 0,
+            claim_ids: Vec::new(env),
+            yield_accrued: 0,
+            yield_to_depositor: 0,
+            platform_share_bps,
+        };
+        if puede_invertir {
+            let shares = Self::depositar_en_boveda(env, &vault, monto_invertible);
+            estado.invested_shares = shares;
+            estado.invested_basis = monto_invertible;
+        }
+        env.storage()
+            .persistent()
+            .set(&DataKey::YieldPosition(position.id), &estado);
+        Self::extender(env, &DataKey::YieldPosition(position.id));
+        YieldPositionFunded {
+            position_id: position.id,
+            loan_id: loan.id,
+            liquid_reserve: estado.reserve,
+            invested_basis: estado.invested_basis,
+            shares: estado.invested_shares,
+        }
+        .publish(env);
+    }
+
+    fn depositar_en_boveda(env: &Env, vault: &Address, amount: i128) -> i128 {
+        let usdc = Self::usdc_address(env);
+        let loan = env.current_contract_address();
+        let amounts = vec![env, amount];
+        let amounts_min = vec![env, amount];
+        let args: Vec<Val> = (amounts, amounts_min, loan.clone(), true).into_val(env);
+        let auth = InvokerContractAuthEntry::Contract(SubContractInvocation {
+            context: ContractContext {
+                contract: usdc,
+                fn_name: Symbol::new(env, "transfer"),
+                args: (loan, vault.clone(), amount).into_val(env),
+            },
+            sub_invocations: Vec::new(env),
+        });
+        env.authorize_as_current_contract(vec![env, auth]);
+        let (_, shares, _allocations): (Vec<i128>, i128, Val) =
+            env.invoke_contract(vault, &Symbol::new(env, "deposit"), args);
+        if shares <= 0 {
+            panic_with_error!(env, Error::ParticipacionInsuficiente);
+        }
+        shares
+    }
+
+    fn crear_reclamo_rendimiento(
+        env: &Env,
+        estado: &mut YieldPositionState,
+        position: &Position,
+        loan_id: u64,
+        basis: i128,
+    ) -> u64 {
+        if basis <= 0
+            || estado.invested_basis <= 0
+            || estado.invested_shares <= 0
+            || basis > estado.invested_basis
+        {
+            panic_with_error!(env, Error::ParticipacionInsuficiente);
+        }
+        let shares = if basis == estado.invested_basis {
+            estado.invested_shares
+        } else {
+            let producto = estado.invested_shares * basis;
+            let base = producto / estado.invested_basis;
+            if producto % estado.invested_basis == 0 {
+                base
+            } else {
+                base + 1
+            }
+        };
+        if shares <= 0 || shares > estado.invested_shares {
+            panic_with_error!(env, Error::ParticipacionInsuficiente);
+        }
+
+        estado.invested_shares -= shares;
+        estado.invested_basis -= basis;
+        estado.pending_shares += shares;
+        estado.pending_basis += basis;
+        let id = Self::siguiente_id(env, DataKey::NextYieldClaimId);
+        let claim = YieldClaim {
+            id,
+            position_id: position.id,
+            loan_id,
+            depositor: position.depositor.clone(),
+            shares,
+            basis,
+            platform_share_bps: estado.platform_share_bps,
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::YieldClaim(id), &claim);
+        Self::extender(env, &DataKey::YieldClaim(id));
+        estado.claim_ids.push_back(id);
+        YieldClaimPending {
+            claim_id: id,
+            position_id: position.id,
+            loan_id,
+            depositor: position.depositor.clone(),
+            basis,
+            shares,
+            platform_share_bps: estado.platform_share_bps,
+        }
+        .publish(env);
+        id
+    }
+
+    fn cargar_estado_rendimiento(env: &Env, position_id: u64) -> YieldPositionState {
+        env.storage()
+            .persistent()
+            .get(&DataKey::YieldPosition(position_id))
+            .unwrap_or_else(|| panic_with_error!(env, Error::PosicionNoExiste))
+    }
+
+    fn yield_vault(env: &Env) -> Address {
+        env.storage()
+            .instance()
+            .get(&DataKey::YieldVault)
+            .unwrap_or_else(|| panic_with_error!(env, Error::NoInicializado))
+    }
+
+    fn asset_address_from_map(env: &Env, record: &Map<Symbol, Val>) -> Address {
+        let key_address = Symbol::new(env, "address");
+        let key_asset = Symbol::new(env, "asset");
+        let value = record
+            .get(key_address)
+            .or_else(|| record.get(key_asset))
+            .unwrap_or_else(|| panic_with_error!(env, Error::BovedaIncompatible));
+        Address::try_from_val(env, &value)
+            .unwrap_or_else(|_| panic_with_error!(env, Error::BovedaIncompatible))
+    }
+
+    /// Reserva principal, interés de todos los periodos restantes y el
+    /// recargo máximo. Solo el excedente sobre esta cifra puede invertirse.
+    fn reserva_liquidacion_maxima(loan: &Loan) -> i128 {
+        let capital_pendiente = loan.principal - loan.principal_paid;
+        if capital_pendiente <= 0 {
+            return 0;
+        }
+        let periodos_restantes = loan.installments.saturating_sub(loan.periods_accrued) as i128;
+        let interes_por_periodo =
+            capital_pendiente * loan.terms.rate_bps as i128 / BPS / MESES_POR_ANIO;
+        let interes_futuro = interes_por_periodo * periodos_restantes;
+        let interes_pendiente = loan.interest_accrued - loan.interest_paid + interes_futuro;
+        let deuda_maxima = capital_pendiente + interes_pendiente;
+        deuda_maxima + deuda_maxima * loan.terms.late_fee_bps as i128 / BPS
+    }
+
     fn validar_params(env: &Env, p: &LoanParams) {
         let bps = BPS as u32;
         let ok = p.max_ltv_bps > 0
@@ -872,7 +1363,9 @@ impl LoanContract {
     /// sobre el saldo de capital vigente (que no cambió entre tanto).
     fn devengar(loan: &mut Loan, now: u64) {
         let saldo = loan.principal - loan.principal_paid;
-        let iniciados = Self::periodos_iniciados(loan, now).min(u32::MAX as u64) as u32;
+        // El interés simple se limita a los periodos contratados; después
+        // del vencimiento final crece el recargo, no el interés sin límite.
+        let iniciados = Self::periodos_iniciados(loan, now).min(loan.installments as u64) as u32;
         if saldo <= 0 || iniciados <= loan.periods_accrued {
             return;
         }
@@ -1030,6 +1523,16 @@ impl LoanContract {
         let ledgers = Self::ttl_prestamo(env, l);
         Self::extender_hasta(env, &DataKey::Loan(l.id), ledgers);
         Self::extender_hasta(env, &DataKey::Position(l.position_id), ledgers);
+        if let Some(state) = env
+            .storage()
+            .persistent()
+            .get::<_, YieldPositionState>(&DataKey::YieldPosition(l.position_id))
+        {
+            Self::extender(env, &DataKey::YieldPosition(l.position_id));
+            for claim_id in state.claim_ids.iter() {
+                Self::extender(env, &DataKey::YieldClaim(claim_id));
+            }
+        }
     }
 
     fn ttl_prestamo(env: &Env, l: &Loan) -> u32 {
