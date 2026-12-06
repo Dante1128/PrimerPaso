@@ -9,6 +9,7 @@ import { Dato, Estado, LinkTx, Tarjeta, Vacio, fecha, usdc } from "@/components/
 
 const PESTANAS = [
   { id: "resumen", txt: "Pool e ingresos" },
+  { id: "rendimiento", txt: "Rendimiento" },
   { id: "mora", txt: "Mora y liquidación" },
   { id: "parametros", txt: "Parámetros" },
   { id: "kyc", txt: "KYC" },
@@ -38,12 +39,119 @@ export default function PanelAdmin({ nombre, adminId }: { nombre: string; adminI
         ))}
       </nav>
       {tab === "resumen" && <Resumen />}
+      {tab === "rendimiento" && <Rendimiento />}
       {tab === "mora" && <Mora />}
       {tab === "parametros" && <Parametros />}
       {tab === "kyc" && <RevisionKyc />}
       {tab === "solicitudes" && <RevisionSolicitudes />}
       {tab === "equipo" && <Equipo adminId={adminId} />}
       {tab === "auditoria" && <Auditoria />}
+    </div>
+  );
+}
+
+/* ---------------- Monitor DeFindex (solo lectura) ---------------- */
+type EstadoDeFindex = {
+  configurado: boolean;
+  red: string;
+  mensaje?: string;
+  vaultId?: string;
+  activoPrestamo?: string;
+  compatibleConPrestamo?: boolean;
+  consultadoEn?: string;
+  activos?: {
+    activo: string;
+    compatibleConPrestamo: boolean;
+    estrategias: { direccion: string; nombre: string; pausada: boolean | null }[];
+    liquidoUsdc: string;
+    invertidoUsdc: string;
+    totalUsdc: string;
+  }[];
+};
+
+function Rendimiento() {
+  const [estado, setEstado] = useState<EstadoDeFindex | null>(null);
+  const [error, setError] = useState("");
+
+  const cargar = useCallback(() => {
+    api<EstadoDeFindex>("/api/admin/yield")
+      .then((data) => {
+        setError("");
+        setEstado(data);
+      })
+      .catch((e) => {
+        setEstado(null);
+        setError((e as Error).message);
+      });
+  }, []);
+  useEffect(() => {
+    cargar();
+  }, [cargar]);
+
+  return (
+    <div className="space-y-4">
+      <Tarjeta titulo="Bóveda DeFindex · solo lectura" accion={<Boton variant="ghost" onClick={() => { setError(""); cargar(); }}>Actualizar</Boton>}>
+        {error ? (
+          <Alerta tipo="error">{error}</Alerta>
+        ) : !estado ? (
+          <Spinner className="h-5 w-5 text-ink/40" />
+        ) : !estado.configurado ? (
+          <Alerta tipo="info">{estado.mensaje}</Alerta>
+        ) : (
+          <div className="space-y-4">
+            {estado.compatibleConPrestamo ? (
+              <Alerta tipo="success">El activo de la bóveda coincide con el USDC configurado para los préstamos.</Alerta>
+            ) : (
+              <Alerta tipo="error">El activo de la bóveda no coincide con el USDC del préstamo. Esta bóveda no puede recibir las garantías actuales.</Alerta>
+            )}
+            <div className="grid gap-4 md:grid-cols-2">
+              <Dato label="Red" valor={estado.red} />
+              <Dato label="Contrato de la bóveda" valor={<span className="break-all font-mono text-sm">{estado.vaultId}</span>} />
+              <Dato label="USDC del préstamo" valor={<span className="break-all font-mono text-sm">{estado.activoPrestamo}</span>} />
+              {estado.consultadoEn && <Dato label="Última lectura" valor={new Date(estado.consultadoEn).toLocaleString("es-BO")} />}
+            </div>
+          </div>
+        )}
+      </Tarjeta>
+
+      {estado?.configurado && (
+        <>
+          {(estado.activos ?? []).map((activo) => (
+            <Tarjeta key={activo.activo} titulo="Activo y saldos de la bóveda">
+              <div className="space-y-5">
+                <Dato
+                  label={`Activo ${activo.compatibleConPrestamo ? "· compatible" : "· incompatible"}`}
+                  valor={<span className="break-all font-mono text-sm">{activo.activo}</span>}
+                />
+                <div className="grid gap-4 sm:grid-cols-3">
+                  <Dato label="Saldo líquido" valor={usdc(activo.liquidoUsdc)} destacado />
+                  <Dato label="Saldo invertido" valor={usdc(activo.invertidoUsdc)} />
+                  <Dato label="Total administrado" valor={usdc(activo.totalUsdc)} />
+                </div>
+                <div>
+                  <h3 className="mb-2 text-xs font-bold uppercase tracking-wide text-ink/50">Estrategias</h3>
+                  {activo.estrategias.length === 0 ? (
+                    <p className="text-sm text-ink/60">No hay estrategias registradas para este activo.</p>
+                  ) : (
+                    <ul className="divide-y divide-ink/10">
+                      {activo.estrategias.map((estrategia) => (
+                        <li key={estrategia.direccion} className="flex flex-col gap-1 py-2 text-sm sm:flex-row sm:items-center sm:justify-between">
+                          <span className="font-medium">{estrategia.nombre}</span>
+                          <span className="break-all font-mono text-xs text-ink/60">{estrategia.direccion}</span>
+                          <span className="text-xs text-ink/60">{estrategia.pausada === null ? "Estado no disponible" : estrategia.pausada ? "Pausada" : "Activa"}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            </Tarjeta>
+          ))}
+          <Alerta tipo="info">
+            Los saldos son una lectura simulada de la cadena. No representan APY ni garantizan rescate inmediato. Este panel no deposita ni invierte garantías.
+          </Alerta>
+        </>
+      )}
     </div>
   );
 }

@@ -21,6 +21,14 @@ Esta fase no cambia la red Testnet a Mainnet ni mueve fondos reales.
   activos ni contabiliza rendimientos.
 - PostgreSQL ya tiene `yield_accrued`, `yield_to_depositor` y el tipo de ingreso
   `yield_share`; esos campos aún no representan un flujo de rendimiento real.
+- **Monitor administrativo de solo lectura implementado el 6 de diciembre de
+  2026:** la pestaña Rendimiento consulta `get_assets()` y
+  `fetch_total_managed_funds()` por simulación Soroban, y muestra activo,
+  estrategia, pausa, saldo líquido e invertido. El endpoint exige rol admin,
+  no almacena la respuesta en caché y se habilita en Testnet configurando
+  `DEFINDEX_VAULT_CONTRACT_ID`. Compara el activo de la bóveda con el USDC del
+  préstamo y advierte si no coinciden. No deposita fondos, no invierte
+  garantías y no estima APY.
 
 ## Decisión de integración
 
@@ -80,9 +88,11 @@ si una devolución es inmediata o está pendiente.
 4. **Contabilidad e indexación:** agregar una migración nueva para el estado
    necesario; conservar el historial existente y hacer idempotente el registro
    del rendimiento realizado y su reparto.
-5. **Operación y panel:** mostrar saldo líquido, saldo invertido, valor
-   rescatable, rendimiento realizado, reparto y estado de rescates pendientes.
-   El APY se presenta como histórico/variable, nunca como promesa.
+5. **Operación y panel:** el monitor de solo lectura ya muestra activo,
+   estrategia, pausa, saldo líquido e invertido, y compatibilidad con el USDC
+   del préstamo. Aún faltan valor rescatable, rendimiento realizado, reparto
+   y estado de rescates pendientes. El APY se presentará como
+   histórico/variable, nunca como promesa.
 6. **Aceptación en Testnet:** probar depósito, apertura, pago parcial, pago
    total, mora, liquidación, rescate pausado, falta de liquidez, pérdida y
    recuperación. No desplegar en Mainnet sin revisión independiente.
